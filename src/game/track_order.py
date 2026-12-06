@@ -1,7 +1,47 @@
 """Ordering questions from equal, consecutive player submissions."""
+from collections import deque
 import random
 import re
 from urllib.parse import urlparse
+
+
+def _question_artist(q):
+    if not isinstance(q, dict):
+        return ""
+    meta = str(q.get("track_meta") or "")
+    if " - " not in meta:
+        return ""
+    return meta.split(" - ", 1)[0].strip().lower()
+
+
+def avoid_adjacent_artists(questions):
+    """Return a new list placing questions so adjacent items avoid repeating the same non-empty artist."""
+    if len(questions) <= 1:
+        return list(questions)
+
+    buckets = {}
+    first_pos = {}
+    for idx, q in enumerate(questions):
+        artist = _question_artist(q)
+        key = artist if artist else (None, idx)
+        if key not in buckets:
+            buckets[key] = deque()
+            first_pos[key] = idx
+        buckets[key].append(q)
+
+    result = []
+    prev_artist = ""
+    while buckets:
+        candidates = [k for k in buckets if not (prev_artist and k == prev_artist)]
+        if not candidates:
+            candidates = list(buckets.keys())
+        best_key = min(candidates, key=lambda k: (-len(buckets[k]), first_pos[k]))
+        q = buckets[best_key].popleft()
+        if not buckets[best_key]:
+            del buckets[best_key]
+        result.append(q)
+        prev_artist = best_key if isinstance(best_key, str) else ""
+    return result
 
 
 def player_blocks(urls, player_count=0):
@@ -25,19 +65,50 @@ def player_blocks(urls, player_count=0):
 
 
 def mix_player_questions(groups, rng=None):
-    """Keep every question, avoiding adjacent owners whenever possible."""
+    """Keep every question, avoiding adjacent owners and adjacent artists whenever possible."""
     rng = rng or random
     pools = [list(group) for group in groups]
     for pool in pools:
         rng.shuffle(pool)
+    artist_counts = {}
+    for pool in pools:
+        for q in pool:
+            artist = _question_artist(q)
+            if artist:
+                artist_counts[artist] = artist_counts.get(artist, 0) + 1
     result, previous, repeats = [], None, 0
+    prev_artist = ""
     while any(pools):
         available = [i for i, pool in enumerate(pools) if pool and i != previous]
         if not available:
             available = [i for i, pool in enumerate(pools) if pool]
         largest = max(len(pools[i]) for i in available)
-        owner = rng.choice([i for i in available if len(pools[i]) == largest])
+        tied = [i for i in available if len(pools[i]) == largest]
+        if prev_artist:
+            diff_artist_owners = [
+                i for i in tied
+                if any(_question_artist(q) != prev_artist for q in pools[i])
+            ]
+            if diff_artist_owners:
+                tied = diff_artist_owners
+        owner = rng.choice(tied)
         repeats += owner == previous
-        result.append(pools[owner].pop())
+        pool = pools[owner]
+        candidates = [
+            idx for idx, q in enumerate(pool)
+            if not (prev_artist and _question_artist(q) == prev_artist)
+        ]
+        if not candidates:
+            candidates = list(range(len(pool)))
+        chosen_idx = max(
+            candidates,
+            key=lambda idx: (artist_counts.get(_question_artist(pool[idx]), 0), idx),
+        )
+        q = pool.pop(chosen_idx)
+        chosen_artist = _question_artist(q)
+        if chosen_artist:
+            artist_counts[chosen_artist] -= 1
+        result.append(q)
         previous = owner
+        prev_artist = chosen_artist
     return result, repeats

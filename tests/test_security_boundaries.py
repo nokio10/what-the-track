@@ -45,6 +45,7 @@ class WebSecurityTests(unittest.TestCase):
         self.m = self.module
         self.m.game = self.m.GameState()
         self.m.admin_sids.clear()
+        self.m._clear_game_state_file()
         self.clients = []
 
     def tearDown(self):
@@ -229,3 +230,187 @@ class WebSecurityTests(unittest.TestCase):
         # Bob, который держал кнопку, пока Alice не было, получает сигнал её убрать.
         self.assertIn(self._sid(alice), [e['args'][0]['vip_id'] for e in bob.get_received()
                                          if e['name'] == 'allow_next_question'])
+
+    def test_track_meta_not_leaked_during_question_phase_but_shown_on_reveal(self):
+        self.m.game.game_id = 'META'
+        self.m.game.questions = [{
+            'id': 'q1',
+            'question': 'Sing it ___',
+            'answer': 'loudly',
+            'track_meta': 'Secret Artist - Secret Title',
+            'is_asr_track': True,
+        }]
+        self.m.game.is_active = True
+        admin = self.client(admin=True)
+        alice = self.client()
+        alice.emit('join_game', {'name': 'Alice', 'player_id': 'alice-id'})
+        alice.get_received()
+
+        admin.emit('admin_next_question', {'from_index': -1})
+        q_events = alice.get_received()
+        new_q = next(e['args'][0] for e in q_events if e['name'] == 'new_question')
+        self.assertNotIn('track_meta', new_q)
+        self.assertTrue(new_q['is_asr_track'])
+        self.assertNotIn('Secret Artist', str(q_events))
+
+        # Reconnect during question phase must also hide track_meta
+        alice.disconnect()
+        alice = self.client()
+        alice.emit('join_game', {'name': 'Alice', 'player_id': 'alice-id'})
+        rejoin_events = alice.get_received()
+        self.assertNotIn('Secret Artist', str(rejoin_events))
+        status = next(e['args'][0] for e in rejoin_events if e['name'] == 'game_status')
+        self.assertNotIn('track_meta', status['question_data'])
+        self.assertTrue(status['question_data']['is_asr_track'])
+
+        # Reveal must include track_meta
+        admin.emit('admin_show_answer')
+        reveal_events = alice.get_received()
+        shown = next(e['args'][0] for e in reveal_events if e['name'] == 'show_answer_client')
+        self.assertEqual(shown['track_meta'], 'Secret Artist - Secret Title')
+
+    def test_typo_tolerant_scoring_and_admin_accept_answer_with_live_sync(self):
+        self.m.game.game_id = 'TYPO'
+        self.m.game.questions = [{
+            'id': 'q1',
+            'question': 'Say ___',
+            'answer': 'привет',
+            'track_meta': 'Artist - Song',
+        }]
+        self.m.game.is_active = True
+        admin = self.client(admin=True)
+        alice, bob = self.client(), self.client()
+        alice.emit('join_game', {'name': 'Alice', 'player_id': 'a-id'})
+        bob.emit('join_game', {'name': 'Bob', 'player_id': 'b-id'})
+        admin.emit('admin_next_question', {'from_index': -1})
+        admin.emit('admin_audio_finished')
+        with patch.object(self.m.socketio, 'start_background_task'):
+            # Alice has a single adjacent transposition typo -> auto-accepted
+            alice.emit('submit_answer', {'answer': 'првиет'})
+            # Bob has a wrong answer -> 0 pts initially
+            bob.emit('submit_answer', {'answer': 'покачто'})
+        admin.get_received(); alice.get_received(); bob.get_received()
+
+        admin.emit('admin_show_answer')
+        scores = {p['name']: p['score'] for p in self.m.game.players.values()}
+        self.assertEqual(scores, {'Alice': 2, 'Bob': 0})
+
+        # Anonymous cannot accept answer
+        bob.emit('admin_accept_answer', {'name': 'Bob'})
+        self.assertEqual(self.m.game.players[self._sid(bob)]['score'], 0)
+
+        # Admin accepts Bob's answer (+2 once, live leaderboard_update & updated round_results)
+        admin.get_received(); bob.get_received()
+        admin.emit('admin_accept_answer', {'name': 'bob'})
+        self.assertEqual(self.m.game.players[self._sid(bob)]['score'], 2)
+        self.assertEqual(self.m.game.last_reveal['deltas']['Bob'], 2)
+
+        bob_events = bob.get_received()
+        lb_evt = next(e['args'][0] for e in bob_events if e['name'] == 'leaderboard_update')
+        self.assertEqual(lb_evt['accepted_name'], 'Bob')
+        self.assertEqual({p['name']: p['score'] for p in lb_evt['leaderboard']}, {'Alice': 2, 'Bob': 2})
+
+        admin_events = admin.get_received()
+        round_res = next(e['args'][0] for e in admin_events if e['name'] == 'round_results')
+        bob_row = next(r for r in round_res if r['name'] == 'Bob')
+        self.assertTrue(bob_row['is_correct'])
+
+        # Duplicate accept does not award another +2
+        admin.emit('admin_accept_answer', {'name': 'Bob'})
+        self.assertEqual(self.m.game.players[self._sid(bob)]['score'], 2)
+
+        # Manual give/take point also emits leaderboard_update to players
+        bob.get_received()
+        admin.emit('admin_give_point', {'id': self._sid(bob)})
+        self.assertEqual(self.m.game.players[self._sid(bob)]['score'], 3)
+        self.assertIn('leaderboard_update', [e['name'] for e in bob.get_received()])
+
+        bob.get_received()
+        admin.emit('admin_take_point', {'id': self._sid(bob)})
+        self.assertEqual(self.m.game.players[self._sid(bob)]['score'], 2)
+        self.assertIn('leaderboard_update', [e['name'] for e in bob.get_received()])
+
+    def test_scan_saved_games_requires_both_nonempty_audio_files(self):
+        import json
+        gid_ok = 'GOOD1'
+        gid_missing2 = 'MISS2'
+        gid_empty = 'ZERO2'
+        qs = [{'id': 'q1', 'question': 'A ___', 'answer': 'test'}]
+        for gid in (gid_ok, gid_missing2, gid_empty):
+            Path(self.m.MEDIA_ROOT, f'{gid}-questions.json').write_text(json.dumps(qs))
+            mdir = Path(self.m.MEDIA_ROOT, f'{gid}-media')
+            mdir.mkdir(exist_ok=True)
+            (mdir / 'q1-1.mp3').write_bytes(b'audio1')
+        (Path(self.m.MEDIA_ROOT, f'{gid_ok}-media') / 'q1-2.mp3').write_bytes(b'audio2')
+        (Path(self.m.MEDIA_ROOT, f'{gid_empty}-media') / 'q1-2.mp3').write_bytes(b'')
+
+        scanned = {g['game_id']: g for g in self.m.scan_saved_games()}
+        self.assertTrue(scanned[gid_ok]['is_valid'])
+        self.assertFalse(scanned[gid_missing2]['is_valid'])
+        self.assertFalse(scanned[gid_empty]['is_valid'])
+
+    def test_active_game_state_persists_and_restores_across_restart(self):
+        import json
+        admin = self.client(admin=True)
+        admin.emit('admin_create_game')
+        gid = self.m.game.game_id
+        qs = [{'id': 'q1', 'question': 'White ___', 'answer': 'snow'}]
+        Path(self.m.MEDIA_ROOT, f'{gid}-questions.json').write_text(json.dumps(qs))
+        admin.emit('admin_start_round')
+        alice = self.client()
+        alice.emit('join_game', {'name': 'Alice', 'player_id': 'alice-secret'})
+        admin.emit('admin_next_question', {'from_index': -1})
+        admin.emit('admin_audio_finished')
+        with patch.object(self.m.socketio, 'start_background_task'):
+            alice.emit('submit_answer', {'answer': 'snow'})
+        admin.emit('admin_show_answer')
+
+        state_file = Path(self.m._state_file_path())
+        self.assertTrue(state_file.exists())
+
+        # Simulate server restart
+        alice.disconnect()
+        self.m.game = self.m.GameState()
+        self.assertTrue(self.m._load_game_state_on_startup())
+        self.assertEqual(self.m.game.game_id, gid)
+        self.assertEqual(self.m.game.current_phase, 'answer')
+        self.assertEqual(len(self.m.game.players), 1)
+        restored_sid, restored_p = next(iter(self.m.game.players.items()))
+        self.assertTrue(restored_sid.startswith('offline:'))
+        self.assertFalse(restored_p['online'])
+        self.assertEqual(restored_p['score'], 2)
+
+        # Stranger with wrong player_id cannot steal restored Alice
+        impostor = self.client()
+        impostor.emit('join_game', {'name': 'Alice', 'player_id': 'wrong-id'})
+        self.assertIn('join_error', [e['name'] for e in impostor.get_received()])
+
+        # Real Alice reclaims her score and receives answer state
+        alice2 = self.client()
+        alice2.emit('join_game', {'name': 'Alice', 'player_id': 'alice-secret'})
+        events = alice2.get_received()
+        self.assertIn('show_answer_client', [e['name'] for e in events])
+        reclaimed = self.m.game.players[self._sid(alice2)]
+        self.assertTrue(reclaimed['online'])
+        self.assertEqual(reclaimed['score'], 2)
+
+        # Hard reset clears state file
+        admin.emit('admin_hard_reset')
+        self.assertFalse(state_file.exists())
+
+    def test_reconnect_on_finished_phase_receives_final_results(self):
+        self.m.game.game_id = 'DONE'
+        self.m.game.questions = [{'id': 'q1', 'question': 'A ___', 'answer': 'snow'}]
+        self.m.game.is_active = True
+        admin = self.client(admin=True)
+        alice = self.client()
+        alice.emit('join_game', {'name': 'Alice', 'player_id': 'alice-id'})
+        admin.emit('admin_end_game')
+        alice.disconnect()
+
+        alice2 = self.client()
+        alice2.emit('join_game', {'name': 'Alice', 'player_id': 'alice-id'})
+        events = alice2.get_received()
+        status = next(e['args'][0] for e in events if e['name'] == 'game_status')
+        self.assertEqual(status['state'], 'finished')
+        self.assertEqual(status['final_results']['winners'], [{'name': 'Alice', 'score': 0}])

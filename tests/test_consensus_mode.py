@@ -208,11 +208,18 @@ class MixSupportTests(unittest.TestCase):
 
 
 class SelectGeneralQuestionTests(unittest.TestCase):
+    DISTINCT_WORDS = [
+        "облако", "фонарь", "трамвай", "берега", "камень", "парус", "шторм", "маяк",
+        "крыша", "мост", "огонь", "пепел", "тетрадь", "вокзал", "билет", "перрон",
+        "снежок", "метель", "сугроб", "фонари", "речка", "туман", "болото", "овраг",
+        "роща", "берёза", "тополь", "клёны", "сосна", "кедры", "скала", "ущелье",
+        "долина", "тропа", "причал", "бухта", "залив", "остров", "корабль", "якорь",
+    ]
+
     def song(self):
-        tokens = ["слово%02d" % i for i in range(40)]
-        return [{"word": t.replace("слово", "песня"), "start": 13.0 + i * 1.0,
+        return [{"word": w, "start": 13.0 + i * 1.0,
                  "end": 13.0 + i * 1.0 + 0.6, "is_eol": i % 4 == 3}
-                for i, t in enumerate(tokens)]
+                for i, w in enumerate(self.DISTINCT_WORDS)]
 
     def test_empty_allowed_set_gives_no_question(self):
         self.assertIsNone(select_general_question(self.song(), allowed=set()))
@@ -230,6 +237,81 @@ class SelectGeneralQuestionTests(unittest.TestCase):
         allowed = {i for i in range(len(song)) if i != free}
         picked = select_general_question(song, allowed=allowed)
         self.assertIn(picked, allowed)
+
+    def test_select_general_question_iterates_past_five_failing_candidates(self):
+        song = self.song()
+        # Первые 6 топовых EOL-кандидатов делаем невалидными (большая пауза >5с
+        # перед каждым? Нет, проще — дублируем их слово за 5с до них -> спойлер!).
+        # Вместо этого ставим 6 кандидатов в prefer, у всех 6 — спойлер в окне,
+        # а 7-й валиден: старый cap range(5) возвращал None.
+        spoiled_indices = {15, 19, 23, 27, 31, 35}
+        for idx in spoiled_indices:
+            song[idx - 3]["word"] = song[idx]["word"]
+        # 7-й валидный кандидат — индекс 22 (не дублирован)
+        picked = select_general_question(
+            song,
+            allowed=spoiled_indices | {22},
+            prefer=spoiled_indices,
+        )
+        self.assertEqual(picked, 22)
+
+    def test_prefer_group_does_not_promote_title_cliche_above_verse_word(self):
+        song = self.song()
+        # Индекс 23 ("овраг") — слово из названия трека и в prefer,
+        # индекс 27 ("клёны") — обычное слово куплета не в prefer.
+        picked = select_general_question(
+            song,
+            allowed={23, 27},
+            prefer={23},
+            song_meta="Группа - Овраг",
+        )
+        self.assertEqual(picked, 27)
+
+    def test_bigram_repeat_penalty_demotes_chorus_cliche(self):
+        song = self.song()
+        # Повторяем биграмму "белый парус" 3 раза в песне -> штраф -55 + freq penalty
+        for pos in (6, 18, 26):
+            song[pos - 1]["word"] = "белый"
+            song[pos]["word"] = "парус"
+        scored = dict((idx, sc) for sc, idx in logic["_score_candidates_with_scores"](song))
+        self.assertLess(scored[26], scored[22])
+
+    def test_short_track_fallback_accepts_14s_question_window(self):
+        # Короткий трек: слова с 0.5с по 22с, ответ на 17.5с -> окно ~17с (<20с, >=14с)
+        short_song = [
+            {"word": w, "start": 0.5 + i * 0.85, "end": 0.5 + i * 0.85 + 0.5, "is_eol": i % 4 == 3}
+            for i, w in enumerate(self.DISTINCT_WORDS[:24])
+        ]
+        picked = select_general_question(short_song, allowed={19})
+        self.assertEqual(picked, 19)
+
+    def test_excluded_answers_skips_already_used_pack_answer(self):
+        song = self.song()
+        first = select_general_question(song)
+        self.assertIsNotNone(first)
+        first_word = song[first]["word"]
+        second = select_general_question(song, excluded_answers={first_word})
+        self.assertIsNotNone(second)
+        self.assertNotEqual(song[second]["word"], first_word)
+
+    def test_healthy_extended_verse_word_beats_normal_range_title_cliche(self):
+        song = self.song()
+        # Индекс 23 ("овраг") — в обычном окне (0.575), но это слово из названия.
+        # Индекс 31 ("ущелье") — в расширенном окне (0.775), но здоровое слово куплета.
+        picked = select_general_question(
+            song,
+            allowed={23, 31},
+            prefer={23},
+            song_meta="Группа - Овраг",
+        )
+        self.assertEqual(picked, 31)
+
+    def test_whisperx_cache_and_vram_guards_present(self):
+        source = (ROOT / "src" / "game" / "generator_service.py").read_text(encoding="utf-8")
+        self.assertIn("from track_order import player_blocks, mix_player_questions, avoid_adjacent_artists", source)
+        self.assertIn("if not use_prompt:", source)
+        self.assertIn("except RuntimeError as e:", source)
+        self.assertIn("release_whisper_models()\n                    vocals_path = isolate_vocals(fpath)", source)
 
 
 class RawSpoilerTests(unittest.TestCase):
@@ -253,6 +335,13 @@ class RawSpoilerTests(unittest.TestCase):
             [{"word": "дорога", "start": 20.0, "end": 20.4}],   # раньше окна вопроса
         ])
         self.assertFalse(logic["raw_spoiler"](target, index))
+
+    def test_boundary_overlapping_occurrence_is_caught_as_spoiler(self):
+        target = {"word": "дорога", "start": 60.0, "end": 60.5}
+        # Другая модель слышит слово на границе начала окна (q_start_sec=32.0):
+        # start=31.7 < 32.0 < end=32.3 -> частичное перекрытие должно считаться спойлером.
+        index = logic["raw_word_index"]([[{"word": "дорога", "start": 31.7, "end": 32.3}]])
+        self.assertTrue(logic["raw_spoiler"](target, index, q_start_sec=32.0))
 
 
 class LegacyPathTests(unittest.TestCase):

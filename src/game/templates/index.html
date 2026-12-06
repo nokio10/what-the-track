@@ -312,7 +312,7 @@
                 statusCorrect: "✅ CORRECT! +2 PTS",
                 statusWrong: "❌ WRONG",
                 shortAnswerError: "Min 4 characters",
-                whisperMetaLabel: "Whisper Track"
+                whisperMetaLabel: "AI-transcribed track"
             },
             ru: {
                 gameTitle: "НЕЙРО ИГРА",
@@ -343,11 +343,12 @@
                 statusCorrect: "✅ ВЕРНО! +2 БАЛЛА",
                 statusWrong: "❌ НЕВЕРНО",
                 shortAnswerError: "Минимум 4 символа",
-                whisperMetaLabel: "Whisper-трек"
+                whisperMetaLabel: "Текст распознан ИИ"
             }
         };
 
         let currentLang = localStorage.getItem('neuroPlayerLang') || 'en';
+        let currentQuestionIsAsr = false;
         function t(key) { return i18n[currentLang][key] || key; }
 
         function applyLanguage() {
@@ -364,13 +365,14 @@
             localStorage.setItem('neuroPlayerLang', currentLang);
             document.getElementById('usernameInput').placeholder = t('placeholderName');
             document.getElementById('textAnswer').placeholder = t('placeholderAns');
+            renderQuestionBadge(currentQuestionIsAsr);
         }
 
         function normalizeAnswerForValidation(text) {
             return (text || '')
                 .toLowerCase()
                 .replace(/ё/g, 'е')
-                .replace(/[^\wа-яё]/gi, '');
+                .replace(/[^\wа-яё]|_/gi, '');
         }
 
         function setAnswerError(message) {
@@ -379,14 +381,17 @@
             errorEl.classList.toggle('hidden', !message);
         }
 
-        function renderTrackMeta(trackMeta) {
-            const text = trackMeta ? `${t('whisperMetaLabel')}: ${trackMeta}` : '';
+        function renderQuestionBadge(isAsrTrack) {
+            currentQuestionIsAsr = Boolean(isAsrTrack);
             const questionMetaEl = document.getElementById('questionTrackMetaDisplay');
+            if (!questionMetaEl) return;
+            questionMetaEl.innerText = currentQuestionIsAsr ? t('whisperMetaLabel') : '';
+            questionMetaEl.classList.toggle('hidden', !currentQuestionIsAsr);
+        }
+
+        function renderTrackMeta(trackMeta) {
             const resultMetaEl = document.getElementById('resultTrackMetaDisplay');
-
-            questionMetaEl.innerText = text;
-            questionMetaEl.classList.toggle('hidden', !text);
-
+            const text = trackMeta ? `🎵 ${trackMeta}` : '';
             resultMetaEl.innerText = text;
             resultMetaEl.classList.toggle('hidden', !text);
         }
@@ -428,7 +433,7 @@
                 reconnectionDelayMax: 5000,
                 reconnectionAttempts: Infinity,
                 timeout: 20000,
-                transports: ['websocket', 'polling']  // Используем оба транспорта для надежности
+                transports: ['polling', 'websocket']  // Сначала HTTP: при отказе WebSocket соединение продолжит работать
             });
 
             applyLanguage();
@@ -502,12 +507,38 @@
                 showScreen('waitBlock');
             });
 
+            function renderLeaderboard(lb) {
+                const tbody = document.getElementById('leaderboardBody');
+                tbody.innerHTML = '';
+                (lb || []).forEach((p, i) => {
+                    let cls = (p.name === myName) ? 'current-player-row' : '';
+                    tbody.innerHTML += `<tr class="${cls}"><td>${i+1}</td><td>${escapeHtml(p.name)}</td><td class="text-end">${escapeHtml(p.score)}</td></tr>`;
+                });
+            }
+
+            function renderGameOver(d) {
+                if (!d) return;
+                document.querySelector('.main-game-interface').style.display = 'none';
+                document.getElementById('gameEndOverlay').style.display = 'block';
+                const wins = d.winners || [];
+                const txt = document.getElementById('winnerTextBlock');
+                if(wins.some(w => w.name === myName)) {
+                    txt.innerHTML = `<div class="winner-title mb-2">${t('winnerYou')}</div>`;
+                    startFireworks();
+                } else {
+                    const names = wins.map(w=>escapeHtml(w.name)).join(', ');
+                    txt.innerHTML = `<h3 class="text-white-50">${t('winners')}: <span class="text-accent">${names}</span></h3>`;
+                }
+                const tbody = document.getElementById('finalLeaderboard');
+                tbody.innerHTML = (d.leaderboard || []).map((p,i)=>`<tr><td>${i+1}</td><td>${escapeHtml(p.name)}</td><td class="text-end">${escapeHtml(p.score)}</td></tr>`).join('');
+            }
+
             socket.on('game_status', (d) => {
-                if (d.state === 'question' || d.state === 'answer') {
+                if (d.state === 'question') {
                     if (d.question_data) {
                         document.getElementById('qIndex').innerText = d.question_data.index;
                         document.getElementById('questionTextDisplay').innerText = d.question_data.question || '';
-                        renderTrackMeta(d.question_data.track_meta || '');
+                        renderQuestionBadge(Boolean(d.question_data.is_asr_track));
                     }
                     showScreen('questionBlock');
                     if (d.inputs_enabled) {
@@ -517,6 +548,8 @@
                         document.getElementById('listeningMessage').classList.remove('hidden');
                         document.getElementById('interactionContainer').classList.add('hidden');
                     }
+                } else if (d.state === 'finished' && d.final_results) {
+                    renderGameOver(d.final_results);
                 } else if (d.state === 'finished') {
                     showScreen('resultBlock');
                 }
@@ -529,7 +562,7 @@
                 document.getElementById('timerOverlay').style.display = 'none';
                 document.getElementById('qIndex').innerText = d.index;
                 document.getElementById('questionTextDisplay').innerText = d.question || "";
-                renderTrackMeta(d.track_meta || '');
+                renderQuestionBadge(Boolean(d.is_asr_track));
                 
                 document.getElementById('answerStatus').classList.add('hidden');
                 setAnswerError('');
@@ -558,18 +591,10 @@
                 const i = setInterval(() => { tm--; val.innerText = tm; if(tm<=0) clearInterval(i); }, 1000);
             });
 
-            socket.on('show_answer_client', (d) => {
-                document.getElementById('timerOverlay').style.display = 'none';
-                showScreen('resultBlock');
-                document.getElementById('correctAnswerText').innerText = d.answer;
-                renderTrackMeta(d.track_meta || '');
-
-                // Используем my_delta вместо deltas[myName] для надежности
+            function setPersonalResultStatus(isCorrect) {
                 const card = document.getElementById('resultCardHeader');
                 const statusDiv = document.getElementById('personalStatus');
-                const earned = d.my_delta || 0;
-
-                if (earned > 0) {
+                if (isCorrect) {
                     card.classList.remove('result-fail');
                     card.classList.add('result-success');
                     statusDiv.innerHTML = `<div class="status-badge status-success" data-i18n="statusCorrect">${t('statusCorrect')}</div>`;
@@ -578,17 +603,32 @@
                     card.classList.add('result-fail');
                     statusDiv.innerHTML = `<div class="status-badge status-fail" data-i18n="statusWrong">${t('statusWrong')}</div>`;
                 }
+            }
 
-                const tbody = document.getElementById('leaderboardBody');
-                tbody.innerHTML = '';
-                d.leaderboard.forEach((p, i) => {
-                    let cls = (p.name === myName) ? 'current-player-row' : '';
-                    tbody.innerHTML += `<tr class="${cls}"><td>${i+1}</td><td>${escapeHtml(p.name)}</td><td class="text-end">${escapeHtml(p.score)}</td></tr>`;
-                });
+            socket.on('show_answer_client', (d) => {
+                document.getElementById('timerOverlay').style.display = 'none';
+                showScreen('resultBlock');
+                document.getElementById('correctAnswerText').innerText = d.answer;
+                renderTrackMeta(d.track_meta || '');
+
+                // Используем my_delta вместо deltas[myName] для надежности
+                setPersonalResultStatus((d.my_delta || 0) > 0);
+
+                renderLeaderboard(d.leaderboard);
 
                 amIVip = (d.vip_id === socket.id);
                 isLastRound = d.is_last;
                 document.getElementById('vipNextBtn').classList.add('hidden');
+            });
+
+            socket.on('leaderboard_update', (d) => {
+                if (!d) return;
+                if (Array.isArray(d.leaderboard)) {
+                    renderLeaderboard(d.leaderboard);
+                }
+                if (d.accepted_name && d.accepted_name === myName) {
+                    setPersonalResultStatus(true);
+                }
             });
 
             socket.on('allow_next_question', (d) => {
@@ -617,21 +657,7 @@
                 document.getElementById('vipNextBtn').classList.add('hidden'); 
             };
 
-            socket.on('game_over', (d) => {
-                document.querySelector('.main-game-interface').style.display = 'none';
-                document.getElementById('gameEndOverlay').style.display = 'block';
-                const wins = d.winners || [];
-                const txt = document.getElementById('winnerTextBlock');
-                if(wins.some(w => w.name === myName)) {
-                    txt.innerHTML = `<div class="winner-title mb-2">${t('winnerYou')}</div>`;
-                    startFireworks();
-                } else {
-                    const names = wins.map(w=>escapeHtml(w.name)).join(', ');
-                    txt.innerHTML = `<h3 class="text-white-50">${t('winners')}: <span class="text-accent">${names}</span></h3>`;
-                }
-                const tbody = document.getElementById('finalLeaderboard');
-                tbody.innerHTML = d.leaderboard.map((p,i)=>`<tr><td>${i+1}</td><td>${escapeHtml(p.name)}</td><td class="text-end">${escapeHtml(p.score)}</td></tr>`).join('');
-            });
+            socket.on('game_over', renderGameOver);
 
             window.submitText = function() {
                 const val = document.getElementById('textAnswer').value;
@@ -656,7 +682,10 @@
                 document.getElementById(id).classList.remove('hidden');
             }
 
+            let fireworksStarted = false;
             function startFireworks() {
+                if (fireworksStarted) return;
+                fireworksStarted = true;
                 const c = document.getElementById('fireworksCanvas');
                 const ctx = c.getContext('2d');
                 c.width = window.innerWidth; c.height = window.innerHeight;

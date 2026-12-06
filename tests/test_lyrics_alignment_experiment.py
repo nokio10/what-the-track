@@ -35,9 +35,12 @@ class LyricsAlignmentExperimentTests(unittest.TestCase):
         )
 
         self.assertEqual(stats["matched_line_count"], 1)
+        first_line_words = [w for w in remapped_words if w["lyrics_line_idx"] == 0]
         second_line_words = [w for w in remapped_words if w["lyrics_line_idx"] == 1]
+        self.assertTrue(all(w.get("lyrics_line_unmatched") is False for w in first_line_words))
         self.assertEqual([w["word"] for w in second_line_words], ["Мой", "сотрудник", "долбоеб"])
         self.assertTrue(all(w["lyrics_line"] == "Мой сотрудник долбоеб" for w in second_line_words))
+        self.assertTrue(all(w.get("lyrics_line_unmatched") is True for w in second_line_words))
 
     def test_remaps_line_and_preserves_missing_official_word_as_skipped_before(self):
         words = [
@@ -75,6 +78,36 @@ class LyricsAlignmentExperimentTests(unittest.TestCase):
         # привязка к последнему слову переставила бы слова в тексте вопроса.
         self.assertEqual(remapped_words[0].get("skipped_before"), ["И"])
         self.assertIsNone(remapped_words[-1].get("skipped_before"))
+
+    def test_remaps_unaligned_words_via_acoustic_line_fallback(self):
+        # Все слова БЕЗ lyrics_line_idx (имитация падения align_words_to_lyrics < 40%).
+        words = [
+            {"word": "Город", "start": 20.0, "end": 20.4, "is_eol": False},
+            {"word": "засыпает", "start": 20.45, "end": 21.0, "is_eol": False},
+            {"word": "во", "start": 21.05, "end": 21.2, "is_eol": False},
+            {"word": "тьме", "start": 21.25, "end": 21.7, "is_eol": True},
+            # Пауза 0.6с (>0.45с) без is_eol тоже должна делить строки
+            {"word": "Остается", "start": 22.4, "end": 23.0, "is_eol": False},
+            {"word": "свет", "start": 23.05, "end": 23.4, "is_eol": False},
+            {"word": "в", "start": 23.45, "end": 23.55, "is_eol": False},
+            {"word": "окне", "start": 23.6, "end": 24.0, "is_eol": False},
+        ]
+        official = "\n".join(
+            [
+                "Вступительная строка которой не было",
+                "Город засыпает во тьме",
+                "Остается свет в окне",
+            ]
+        )
+
+        remapped, stats = remap_words_to_official_by_line(words, official)
+
+        self.assertEqual(stats["matched_line_count"], 2)
+        self.assertEqual(remapped[3]["lyrics_line_idx"], 1)
+        self.assertTrue(remapped[3]["is_eol"])
+        self.assertEqual(remapped[7]["lyrics_line_idx"], 2)
+        self.assertEqual(remapped[7]["lyrics_line"], "Остается свет в окне")
+        self.assertTrue(remapped[7]["is_eol"])
 
 
 if __name__ == "__main__":

@@ -10,7 +10,12 @@ from unittest.mock import Mock
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src" / "game"))
 
-from track_order import mix_player_questions, player_blocks  # noqa: E402
+from track_order import (  # noqa: E402
+    _question_artist,
+    avoid_adjacent_artists,
+    mix_player_questions,
+    player_blocks,
+)
 
 
 def track(track_id):
@@ -58,6 +63,79 @@ class TrackOrderTests(unittest.TestCase):
 
     def test_empty(self):
         self.assertEqual(mix_player_questions([[], []]), ([], 0))
+
+    def test_question_artist_extraction(self):
+        self.assertEqual(_question_artist({"track_meta": "Кино - Группа крови"}), "кино")
+        self.assertEqual(_question_artist({"track_meta": "  Artist A  - Song - Remix"}), "artist a")
+        self.assertEqual(_question_artist({"track_meta": "No Separator"}), "")
+        self.assertEqual(_question_artist({}), "")
+
+    def test_avoid_adjacent_artists_separates_clusters_without_dropping(self):
+        questions = [
+            {"id": "1", "track_meta": "Кино - Песня 1"},
+            {"id": "2", "track_meta": "Кино - Песня 2"},
+            {"id": "3", "track_meta": "Кино - Песня 3"},
+            {"id": "4", "track_meta": "Земфира - Песня 1"},
+            {"id": "5", "track_meta": "Сплин - Песня 1"},
+        ]
+        ordered = avoid_adjacent_artists(questions)
+        self.assertIsNot(ordered, questions)
+        self.assertEqual(sorted(q["id"] for q in ordered), ["1", "2", "3", "4", "5"])
+        artists = [_question_artist(q) for q in ordered]
+        self.assertTrue(all(a != b for a, b in zip(artists, artists[1:])))
+
+    def test_avoid_adjacent_artists_handles_unavoidable_and_empty_meta(self):
+        unavoidable = [
+            {"id": "1", "track_meta": "A - 1"},
+            {"id": "2", "track_meta": "A - 2"},
+            {"id": "3", "track_meta": "A - 3"},
+        ]
+        self.assertEqual(len(avoid_adjacent_artists(unavoidable)), 3)
+
+        mixed_empty = [
+            {"id": "1", "track_meta": ""},
+            {"id": "2", "track_meta": ""},
+            {"id": "3", "track_meta": "A - 1"},
+            {"id": "4", "track_meta": "A - 2"},
+        ]
+        ordered = avoid_adjacent_artists(mixed_empty)
+        self.assertEqual(sorted(q["id"] for q in ordered), ["1", "2", "3", "4"])
+        artists = [_question_artist(q) for q in ordered]
+        self.assertFalse(any(a and a == b for a, b in zip(artists, artists[1:])))
+
+    def test_avoid_adjacent_artists_dominant_artist_over_half(self):
+        dominant = [
+            {"id": "1", "track_meta": "A - 1"},
+            {"id": "2", "track_meta": "A - 2"},
+            {"id": "3", "track_meta": "A - 3"},
+            {"id": "4", "track_meta": "A - 4"},
+            {"id": "5", "track_meta": "B - 1"},
+        ]
+        ordered = avoid_adjacent_artists(dominant)
+        self.assertEqual(sorted(q["id"] for q in ordered), ["1", "2", "3", "4", "5"])
+        artists = [_question_artist(q) for q in ordered]
+        adjacent_repeats = sum(1 for a, b in zip(artists, artists[1:]) if a and a == b)
+        # With 4x A and 1x B, mathematical minimum adjacent repeats is 2
+        self.assertEqual(adjacent_repeats, 2)
+
+    def test_mix_player_questions_avoids_adjacent_artists_when_possible(self):
+        groups = [
+            [
+                {"id": "0-1", "track_meta": "Artist A - Song 1"},
+                {"id": "0-2", "track_meta": "Artist B - Song 1"},
+            ],
+            [
+                {"id": "1-1", "track_meta": "Artist A - Song 2"},
+                {"id": "1-2", "track_meta": "Artist C - Song 1"},
+            ],
+        ]
+        for seed in range(25):
+            with self.subTest(seed=seed):
+                result, repeats = mix_player_questions(groups, random.Random(seed))
+                self.assertEqual(repeats, 0)
+                self.assertEqual(len(result), 4)
+                artists = [_question_artist(q) for q in result]
+                self.assertTrue(all(a != b for a, b in zip(artists, artists[1:])))
 
 
 class TrackOrderIntegrationTests(unittest.TestCase):

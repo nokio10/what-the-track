@@ -95,10 +95,29 @@ class HostAndPlayerSessionTests(unittest.TestCase):
         # Пароль уходит в auth при подключении: клики, накопленные за разрыв,
         # приходят раньше join_admin и без этого отклонялись бы.
         admin = ADMIN_TEMPLATE.read_text(encoding="utf-8")
-        self.assertIn("io({auth: (cb) => cb({admin: true, key: getAdminKey()})})", admin)
+        self.assertIn("auth: (cb) => cb({admin: true, key: getAdminKey()})", admin)
+        self.assertIn("transports: ['polling', 'websocket']", admin)
+        self.assertIn("reconnection: true", admin)
         lite = (GAME_DIR / "static" / "socketio-lite.js").read_text(encoding="utf-8")
         self.assertIn("_sendConnect()", lite)
         self.assertNotIn('this._sendRaw("40");', lite)
+
+    def test_player_template_avoids_track_meta_spoiler_and_syncs_leaderboard(self):
+        template = INDEX_TEMPLATE.read_text(encoding="utf-8")
+        self.assertIn("function renderQuestionBadge(isAsrTrack)", template)
+        self.assertIn("renderQuestionBadge(Boolean(d.is_asr_track))", template)
+        self.assertIn("renderQuestionBadge(Boolean(d.question_data.is_asr_track))", template)
+        self.assertIn("socket.on('leaderboard_update'", template)
+        self.assertIn("function setPersonalResultStatus(isCorrect)", template)
+        self.assertIn("function renderLeaderboard(lb)", template)
+        self.assertIn("function renderGameOver(d)", template)
+        self.assertIn("d.state === 'finished' && d.final_results", template)
+
+    def test_admin_template_supports_accepting_player_answer(self):
+        admin = ADMIN_TEMPLATE.read_text(encoding="utf-8")
+        self.assertIn("window.acceptPlayerAnswer", admin)
+        self.assertIn("socket.emit('admin_accept_answer'", admin)
+        self.assertIn("Засчитать ответ (+2)", admin)
 
     def test_player_sees_join_errors_and_server_name(self):
         template = INDEX_TEMPLATE.read_text(encoding="utf-8")

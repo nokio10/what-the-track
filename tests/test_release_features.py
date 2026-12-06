@@ -49,7 +49,7 @@ class ReleaseFeatureTests(unittest.TestCase):
 
         self.assertEqual(get_algorithmic_choice(words), 1)
 
-    def test_build_question_payload_adds_track_meta_only_for_whisper_only_questions(self):
+    def test_build_question_payload_preserves_track_meta_and_sets_is_asr_track(self):
         whisper_payload = build_question_payload(
             question_id="abc123",
             context_str="Write it one more ___",
@@ -66,7 +66,9 @@ class ReleaseFeatureTests(unittest.TestCase):
         )
 
         self.assertEqual(whisper_payload["track_meta"], "Artist - Title")
-        self.assertEqual(lyrics_payload["track_meta"], "")
+        self.assertTrue(whisper_payload["is_asr_track"])
+        self.assertEqual(lyrics_payload["track_meta"], "Artist - Title")
+        self.assertFalse(lyrics_payload["is_asr_track"])
 
     def test_player_answer_validation_rejects_short_answers(self):
         is_valid, message = validate_player_answer_text("abc")

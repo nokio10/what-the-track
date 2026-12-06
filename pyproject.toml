@@ -1,0 +1,3 @@
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+norecursedirs = ["whisper_cache", "mdx_cache", "gigaam_cache", "asr_lab", "asr_lab_wt", "article", "media", "custom_track", ".git", "__pycache__"]

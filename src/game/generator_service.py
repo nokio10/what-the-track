@@ -13,7 +13,7 @@ import multiprocessing
 import ctypes
 import time
 import psutil
-from track_order import player_blocks, mix_player_questions
+from track_order import player_blocks, mix_player_questions, avoid_adjacent_artists
 from collections import Counter
 from types import SimpleNamespace
 from flask import Flask, request, jsonify
@@ -287,19 +287,143 @@ def is_junk_segment(segment_text):
 
     return False
 
+LRC_TIMESTAMP_RE = re.compile(r"\[(\d{1,2}):(\d{2})(?:[.:](\d{1,3}))?\]")
+
+
+def parse_lrc_timed_lines(raw_lrc):
+    """
+    Парсит LRC-текст в список строк с таймкодами, отсортированный по времени.
+    Поддерживает несколько тегов на одной строке ([00:10.00][00:40.00]Текст).
+    Нумерация line_idx (0, 1, 2, ...) совпадает с clean_lrc_lyrics(raw_lrc).
+    """
+    if not raw_lrc:
+        return []
+
+    entries = []
+    order_idx = 0
+    for raw_line in raw_lrc.split("\n"):
+        matches = list(LRC_TIMESTAMP_RE.finditer(raw_line))
+        if not matches:
+            continue
+        remainder = LRC_TIMESTAMP_RE.sub("", raw_line)
+        cleaned = _clean_lyrics_line_text(remainder)
+        if not cleaned or not _line_words(cleaned):
+            continue
+        for match in matches:
+            minutes = int(match.group(1))
+            seconds = int(match.group(2))
+            frac_str = match.group(3)
+            frac = int(frac_str) / (10 ** len(frac_str)) if frac_str else 0.0
+            ts = minutes * 60.0 + seconds + frac
+            entries.append((ts, order_idx, cleaned))
+            order_idx += 1
+
+    entries.sort(key=lambda item: (item[0], item[1]))
+    return [
+        {"time": ts, "text": text, "line_idx": idx}
+        for idx, (ts, _, text) in enumerate(entries)
+    ]
+
+
 def clean_lrc_lyrics(lrc_text):
     """
-    Очищает LRC текст от таймкодов.
+    Очищает LRC текст от таймкодов, служебных заголовков и пустых строк.
     Формат LRC: [00:15.50]Текст строки
-    Возвращает чистый текст без таймкодов.
+    Возвращает чистый текст без таймкодов; нумерация строк совпадает с parse_lrc_timed_lines.
     """
     if not lrc_text:
         return ""
-    # Убираем таймкоды вида [00:15.50] или [00:15]
-    clean_text = re.sub(r'\[\d{2}:\d{2}(?:\.\d{2,3})?\]', '', lrc_text)
-    # Убираем пустые строки и лишние пробелы
-    lines = [line.strip() for line in clean_text.split('\n') if line.strip()]
-    return '\n'.join(lines)
+    timed = parse_lrc_timed_lines(lrc_text)
+    if timed:
+        return "\n".join(item["text"] for item in timed)
+    clean_text = LRC_TIMESTAMP_RE.sub("", lrc_text)
+    lines = []
+    for raw_line in clean_text.split("\n"):
+        cleaned = _clean_lyrics_line_text(raw_line)
+        if cleaned and _line_words(cleaned):
+            lines.append(cleaned)
+    return "\n".join(lines)
+
+
+def align_words_with_lrc_timings(all_words, raw_lrc):
+    """
+    Привязывает распознанные слова к официальным строкам по временным окнам LRC.
+    Устраняет накопление сдвига, свойственное жадному проходу без таймкодов.
+    """
+    empty_stats = {
+        "matched_line_count": 0,
+        "matched_word_count": 0,
+        "match_pct": 0.0,
+    }
+    if not all_words or not raw_lrc:
+        return all_words, empty_stats
+
+    timed_lines = parse_lrc_timed_lines(raw_lrc)
+    if len(timed_lines) < 5:
+        return all_words, empty_stats
+
+    result_words = [dict(word) for word in all_words]
+    used_word_indices = set()
+    matched_lines = 0
+    matched_words = 0
+
+    for k, line in enumerate(timed_lines):
+        t_k = line["time"]
+        t_next = timed_lines[k + 1]["time"] if k + 1 < len(timed_lines) else t_k + 12.0
+        if (t_next - t_k) < 0.2:
+            t_next = t_k + 4.0
+
+        win_start = t_k - 1.2
+        win_end = t_next + 0.8
+        window_indices = []
+        for wi, word in enumerate(result_words):
+            if wi in used_word_indices:
+                continue
+            w_start = word.get("start")
+            w_end = word.get("end")
+            if w_start is None or w_end is None:
+                continue
+            mid = (w_start + w_end) / 2.0
+            if win_start <= mid <= win_end:
+                window_indices.append(wi)
+
+        if not window_indices:
+            continue
+
+        official_words = _line_words(line["text"])
+        if not official_words:
+            continue
+
+        src_words = [result_words[wi]["word"] for wi in window_indices]
+        word_matches = _align_words_in_line(src_words, official_words, min_ratio=0.55)
+        if not word_matches:
+            continue
+
+        matched_lines += 1
+        next_official_ptr = 0
+        for src_i, dst_i, _ratio in word_matches:
+            word_idx = window_indices[src_i]
+            skipped = official_words[next_official_ptr:dst_i] if dst_i > next_official_ptr else []
+            result_words[word_idx]["word"] = official_words[dst_i]
+            result_words[word_idx]["lyrics_line_idx"] = line["line_idx"]
+            result_words[word_idx]["lyrics_line"] = line["text"]
+            result_words[word_idx]["is_eol"] = (dst_i == len(official_words) - 1)
+            result_words[word_idx]["lrc_line_window"] = (t_k, t_next)
+            if skipped:
+                result_words[word_idx]["skipped_before"] = skipped
+            else:
+                result_words[word_idx].pop("skipped_before", None)
+            used_word_indices.add(word_idx)
+            matched_words += 1
+            next_official_ptr = dst_i + 1
+
+    total_official_words = sum(len(_line_words(line["text"])) for line in timed_lines)
+    match_pct = matched_words / max(total_official_words, 1) * 100.0
+    return result_words, {
+        "matched_line_count": matched_lines,
+        "matched_word_count": matched_words,
+        "match_pct": match_pct,
+    }
 
 
 def align_words_to_lyrics(all_words, official_lyrics):
@@ -435,9 +559,10 @@ DSP_COMPRESSOR_THRESHOLD = -20.0
 
 # Тайминги викторины
 MIN_QUESTION_DURATION_MS = 20000  # Минимальная длительность вопроса
+SHORT_TRACK_MIN_QUESTION_DURATION_MS = 14000  # Запасной порог для коротких/интро-треков
 TARGET_QUESTION_DURATION_MS = 28000
 MIN_AUDIO_POSITION = 12.0         # Минимальная позиция слова в секундах (spoiler protection)
-QUESTION_WORD_GUARD_MS = 100
+QUESTION_WORD_GUARD_MS = 150
 # Согласие трёх моделей для треков без текста (см. блок CONSENSUS ниже):
 #   on  — по умолчанию: WhisperX без промпта + две GigaAM на исходном миксе,
 #         вопрос только из слов, которые услышали все три; BS-RoFormer — лишь
@@ -520,6 +645,22 @@ SCORE_UNIQUE_WORD_BONUS = 25      # Бонус за уникальное сло�
 SCORE_RARE_WORD_BONUS = 15        # Бонус за редкое слово (2 вхождения)
 SCORE_FREQUENT_PENALTY = -50      # Штраф за частое слово (>=4 вхождений)
 SCORE_VERB_ENDING_PENALTY = -10   # Штраф за глагольные окончания
+SCORE_TITLE_WORD_PENALTY = -120   # Штраф за слово из названия трека
+
+LYRICS_INLINE_SECTION_RE = re.compile(
+    r"(?i)(?:\b(?:[IVXLC]+|\d+)\s*(?:-\s*й\s*)?"
+    r"(?:куплет|припев|бридж|проигрыш|интро|аутро|verse|chorus|bridge|intro|outro)\b[:.\-–—]*"
+    r"|^(?:припев|куплет|бридж|проигрыш|интро|аутро|verse|chorus|bridge|intro|outro)"
+    r"(?:\s*(?:[IVXLC]+|\d+))?\s*[:\-–—]+\s*)"
+)
+LYRICS_HEADER_ONLY_RE = re.compile(
+    r"(?i)^(?:припев|куплет|бридж|проигрыш|интро|аутро|кода|соло|хор|intro|outro|chorus|verse|bridge)"
+    r"\s*(?:[IVXLC]+|\d+|x\d+|\d+x)?\s*[:.\-–—]*$"
+)
+LYRICS_YEAR_RE = re.compile(r"\b1\d{3}\b|\b20\d{2}\b")
+LYRICS_ATTRIBUTION_RE = re.compile(
+    r"(?i)^(?:слова|музыка|автор|перевод|текст|из\s+к/ф|из\s+романа)\b\s*[:\-–—]"
+)
 
 ALLOWED_SINGLE_CHAR_WORDS = {"а", "и", "в", "к", "с", "у", "о", "я"}
 RUSSIAN_VOWELS = set("аеёиоуыэюя")
@@ -874,7 +1015,66 @@ def _clean_lyrics_line_text(text):
     text = (text or "").replace("\xa0", " ")
     text = re.sub(r"\([^)]*\)", " ", text)
     text = re.sub(r"\[[^\]]*\]", " ", text)
-    return re.sub(r"\s+", " ", text).strip()
+    text = re.sub(r"\s+", " ", text).strip()
+    if not text:
+        return ""
+    text = LYRICS_INLINE_SECTION_RE.sub(" ", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    if not text or LYRICS_HEADER_ONLY_RE.fullmatch(text):
+        return ""
+    return text
+
+
+def _is_non_lyric_line(cleaned_line):
+    if not cleaned_line:
+        return True
+    return bool(LYRICS_YEAR_RE.search(cleaned_line) or LYRICS_ATTRIBUTION_RE.search(cleaned_line))
+
+
+def extract_title_stems(song_meta):
+    if not song_meta:
+        return set()
+    meta_text = str(song_meta)
+    title_part = meta_text.split(" - ", 1)[1] if " - " in meta_text else meta_text
+    cleaned_title = _clean_lyrics_line_text(title_part)
+    if not cleaned_title:
+        return set()
+
+    stems = set()
+    analyzer = _morph_analyzer()
+    for token in _line_words(cleaned_title):
+        clean = clean_word(token)
+        if len(clean) < 4 or clean in STOP_WORDS:
+            continue
+        stems.add(clean)
+        stems.add(clean[:max(4, len(clean) - 2)])
+        if analyzer is not None:
+            normal = clean_word(analyzer.parse(clean)[0].normal_form)
+            if len(normal) >= 4:
+                stems.add(normal)
+    return stems
+
+
+def _word_matches_title_stems(word_text, title_stems):
+    if not title_stems or not word_text:
+        return False
+    clean = clean_word(word_text)
+    if len(clean) < 4:
+        return False
+    if clean in title_stems or clean[:max(4, len(clean) - 2)] in title_stems:
+        return True
+    analyzer = _morph_analyzer()
+    if analyzer is not None:
+        normal = clean_word(analyzer.parse(clean)[0].normal_form)
+        if normal in title_stems:
+            return True
+    return False
+
+
+def is_title_word(word_text, song_meta):
+    if not song_meta or not word_text:
+        return False
+    return _word_matches_title_stems(word_text, extract_title_stems(song_meta))
 
 
 def _line_words(text):
@@ -994,6 +1194,29 @@ def _collect_line_records(all_words):
 
     if current is not None:
         records.append(current)
+
+    if records or not all_words:
+        return records
+
+    chunk_indices = []
+    for idx, word in enumerate(all_words):
+        chunk_indices.append(idx)
+        should_break = bool(word.get("is_eol")) or len(chunk_indices) >= 10
+        if not should_break and idx + 1 < len(all_words):
+            cur_end = word.get("end")
+            next_start = all_words[idx + 1].get("start")
+            if cur_end is not None and next_start is not None and (next_start - cur_end) > 0.45:
+                should_break = True
+        if should_break or idx == len(all_words) - 1:
+            text = " ".join((all_words[i].get("word") or "").strip() for i in chunk_indices).strip()
+            records.append(
+                {
+                    "source_line_idx": len(records),
+                    "text": text,
+                    "word_indices": chunk_indices,
+                }
+            )
+            chunk_indices = []
 
     return records
 
@@ -1136,9 +1359,11 @@ def remap_words_to_official_by_line(all_words, official_lyrics, min_line_similar
             for idx in source_indices:
                 result_words[idx]["lyrics_line_idx"] = final_line_idx
                 result_words[idx]["lyrics_line"] = record["text"]
+                result_words[idx]["lyrics_line_unmatched"] = True
             continue
 
-        official_line = official_lines[pair["official_idx"]]
+        official_idx = pair["official_idx"]
+        official_line = official_lines[official_idx]
         official_words = _line_words(official_line)
         word_matches = _align_words_in_line(source_words, official_words)
         pending_skipped = []
@@ -1147,8 +1372,9 @@ def remap_words_to_official_by_line(all_words, official_lyrics, min_line_similar
         matched_official_indices = {dst for _, dst, _ in word_matches}
 
         for src_idx, word_idx in enumerate(source_indices):
-            result_words[word_idx]["lyrics_line_idx"] = final_line_idx
+            result_words[word_idx]["lyrics_line_idx"] = official_idx
             result_words[word_idx]["lyrics_line"] = official_line
+            result_words[word_idx]["lyrics_line_unmatched"] = False
 
             while next_match_pointer < len(official_words) and next_match_pointer not in matched_official_indices:
                 pending_skipped.append(official_words[next_match_pointer])
@@ -1161,6 +1387,7 @@ def remap_words_to_official_by_line(all_words, official_lyrics, min_line_similar
                     next_match_pointer += 1
 
                 result_words[word_idx]["word"] = official_words[dst_idx]
+                result_words[word_idx]["is_eol"] = (dst_idx == len(official_words) - 1)
                 if pending_skipped:
                     result_words[word_idx]["skipped_before"] = pending_skipped[:]
                     pending_skipped.clear()
@@ -1205,11 +1432,27 @@ def extract_rhyme_words_from_lyrics(lyrics_text):
 
     for idx, raw_line in enumerate(lines):
         line = _clean_lyrics_line_text(raw_line)
+        if _is_non_lyric_line(line):
+            continue
+
+        sent_breaks = list(re.finditer(r'[.!?…][»"\']*\s+', line))
+        if sent_breaks:
+            last_break = sent_breaks[-1]
+            prefix = line[:last_break.start()].rstrip()
+            tail = line[last_break.end():]
+            tail_words = re.findall(r"[а-яёА-ЯЁa-zA-Z]+", tail)
+            prefix_words = re.findall(r"[а-яёА-ЯЁa-zA-Z]+", prefix)
+            if 1 <= len(tail_words) <= 2 and len(prefix_words) >= 2:
+                line = prefix
+
         words_in_line = re.findall(r"[а-яёА-ЯЁa-zA-Z]+", line)
-        if not words_in_line:
+        if len(words_in_line) < 2:
             continue
 
         last_word = words_in_line[-1].lower().replace("ё", "е")
+        clean_tokens = [clean_word(w) for w in _line_words(line) if clean_word(w)]
+        if clean_tokens.count(clean_word(last_word)) > 1:
+            continue
         if len(last_word) >= 2:
             results.append(
                 {
@@ -1290,13 +1533,14 @@ def get_russian_syllable_tail(word, n=3):
     return tail
 
 
-def score_lyrics_rhyme_candidates(rhyme_words, total_lines):
+def score_lyrics_rhyme_candidates(rhyme_words, total_lines, song_meta=""):
     if not rhyme_words or total_lines == 0:
         return []
 
     word_freq_map = Counter(item["word"] for item in rhyme_words)
     line_freq_map = Counter(item["line_norm"] for item in rhyme_words)
     tail_freq_map = Counter(get_russian_syllable_tail(item["word"]) for item in rhyme_words)
+    title_stems = extract_title_stems(song_meta)
     scored = []
 
     for entry in rhyme_words:
@@ -1340,8 +1584,14 @@ def score_lyrics_rhyme_candidates(rhyme_words, total_lines):
         if tail_freq_map[tail] >= 4:
             score -= 10
 
-        if line_freq_map[entry["line_norm"]] > 1:
-            score -= 25
+        line_repeats = line_freq_map[entry["line_norm"]]
+        if line_repeats >= 3:
+            score -= 65
+        elif line_repeats == 2:
+            score -= 35
+
+        if title_stems and _word_matches_title_stems(clean, title_stems):
+            score += SCORE_TITLE_WORD_PENALTY
 
         score += max(0, 12 - int(abs(progress - 0.62) * 40))
         scored.append((score, entry))
@@ -1401,7 +1651,8 @@ def _score_occurrence(all_words, idx, expected_line_idx=None):
     score = 0
     if word.get("is_eol"):
         score += 20
-    if expected_line_idx is not None and word.get("lyrics_line_idx") == expected_line_idx:
+    effective_line_idx = None if word.get("lyrics_line_unmatched") else word.get("lyrics_line_idx")
+    if expected_line_idx is not None and effective_line_idx == expected_line_idx:
         score += 35
     if word.get("skipped_before"):
         score += min(8, len(word["skipped_before"]) * 2)
@@ -1417,7 +1668,7 @@ def _score_occurrence(all_words, idx, expected_line_idx=None):
     return score
 
 
-def rank_lyrics_candidates(official_lyrics, all_words, logger=None):
+def rank_lyrics_candidates(official_lyrics, all_words, logger=None, song_meta=""):
     lines = [line.strip() for line in official_lyrics.split("\n") if line.strip()]
     total_lines = len(lines)
     if total_lines < 5:
@@ -1427,7 +1678,7 @@ def rank_lyrics_candidates(official_lyrics, all_words, logger=None):
     if not rhyme_words:
         return []
 
-    scored = score_lyrics_rhyme_candidates(rhyme_words, total_lines)
+    scored = score_lyrics_rhyme_candidates(rhyme_words, total_lines, song_meta=song_meta)
     if not scored:
         return []
 
@@ -1436,9 +1687,45 @@ def rank_lyrics_candidates(official_lyrics, all_words, logger=None):
     ranked = []
     for lyric_score, rhyme_entry in scored[:25]:
         target_clean = clean_word(rhyme_entry["word"])
+        line_tokens_clean = [
+            clean_word(w)
+            for w in _line_words(rhyme_entry["line"])
+            if clean_word(w)
+        ]
+        if line_tokens_clean.count(target_clean) > 1:
+            continue
+        prev_line_words = line_tokens_clean[:-1]
         for idx, word in enumerate(all_words):
             if clean_word(word["word"]) != target_clean:
                 continue
+
+            effective_line_idx = (
+                None if word.get("lyrics_line_unmatched") else word.get("lyrics_line_idx")
+            )
+            if effective_line_idx is not None:
+                if effective_line_idx != rhyme_entry["line_idx"]:
+                    continue
+                has_later_same_line_match = any(
+                    not all_words[j].get("lyrics_line_unmatched")
+                    and all_words[j].get("lyrics_line_idx") == rhyme_entry["line_idx"]
+                    and clean_word(all_words[j]["word"]) == target_clean
+                    for j in range(idx + 1, len(all_words))
+                )
+                if has_later_same_line_match:
+                    continue
+            elif prev_line_words:
+                preceding_asr = [
+                    clean_word(all_words[j]["word"])
+                    for j in range(max(0, idx - 4), idx)
+                    if clean_word(all_words[j]["word"])
+                ]
+                has_prev_match = any(
+                    _levenshtein_ratio(pw, aw) >= 0.65
+                    for pw in prev_line_words[-2:]
+                    for aw in preceding_asr[-3:]
+                )
+                if not has_prev_match:
+                    continue
 
             occurrence_score = _score_occurrence(
                 all_words,
@@ -1467,8 +1754,8 @@ def rank_lyrics_candidates(official_lyrics, all_words, logger=None):
     return ranked
 
 
-def select_word_from_lyrics_algorithmically(official_lyrics, all_words, logger=None):
-    ranked = rank_lyrics_candidates(official_lyrics, all_words, logger=logger)
+def select_word_from_lyrics_algorithmically(official_lyrics, all_words, logger=None, song_meta=""):
+    ranked = rank_lyrics_candidates(official_lyrics, all_words, logger=logger, song_meta=song_meta)
     if not ranked:
         return -1, "", None
     best = ranked[0]
@@ -1476,13 +1763,19 @@ def select_word_from_lyrics_algorithmically(official_lyrics, all_words, logger=N
     return best["idx"], best["line"], best.get("line_idx")
 
 
-def score_candidates(all_words, extended_range=False, logger=None):
+def _score_candidates_with_scores(all_words, extended_range=False, logger=None, song_meta=""):
     if not all_words:
         return []
 
     scores = []
     total_words = len(all_words)
     freq_map = Counter(clean_word(word["word"]) for word in all_words)
+    title_stems = extract_title_stems(song_meta)
+    bigram_freq = Counter(
+        (clean_word(all_words[i - 1]["word"]), clean_word(all_words[i]["word"]))
+        for i in range(1, total_words)
+        if clean_word(all_words[i - 1]["word"]) and clean_word(all_words[i]["word"])
+    )
 
     min_progress = 0.20 if extended_range else 0.30
     max_progress = 0.85 if extended_range else 0.72
@@ -1534,8 +1827,22 @@ def score_candidates(all_words, extended_range=False, logger=None):
             score += SCORE_UNIQUE_WORD_BONUS
         elif count == 2:
             score += SCORE_RARE_WORD_BONUS
+        elif count == 3:
+            score -= 20
         elif count >= 4:
             score += SCORE_FREQUENT_PENALTY
+
+        if idx > 0:
+            prev_clean = clean_word(all_words[idx - 1]["word"])
+            if prev_clean:
+                bg_count = bigram_freq[(prev_clean, clean)]
+                if bg_count >= 3:
+                    score -= 55
+                elif bg_count == 2:
+                    score -= 20
+
+        if title_stems and _word_matches_title_stems(clean, title_stems):
+            score += SCORE_TITLE_WORD_PENALTY
 
         if clean.endswith(("ать", "ить", "ять", "еть", "ует", "ает")):
             score += SCORE_VERB_ENDING_PENALTY
@@ -1569,19 +1876,35 @@ def score_candidates(all_words, extended_range=False, logger=None):
     scores.sort(key=lambda item: (item[0], item[1]), reverse=True)
     top_debug = [(all_words[idx]["word"], score) for score, idx in scores[:5]]
     _log(logger, f"📊 Топ-5 кандидатов (алгоритм): {top_debug}")
-    return [idx for score, idx in scores]
+    return scores
 
 
-def get_algorithmic_choice(all_words, extended_range=False, logger=None):
+def score_candidates(all_words, extended_range=False, logger=None, song_meta=""):
+    scored = _score_candidates_with_scores(
+        all_words,
+        extended_range=extended_range,
+        logger=logger,
+        song_meta=song_meta,
+    )
+    return [idx for _, idx in scored]
+
+
+def get_algorithmic_choice(all_words, extended_range=False, logger=None, song_meta=""):
     ranked_indices = score_candidates(
         all_words,
         extended_range=extended_range,
         logger=logger,
+        song_meta=song_meta,
     )
     if not ranked_indices and not extended_range:
         # В обычном окне позиции кандидатов нет — расширенное, как в
         # select_general_question, а не пропуск трека.
-        ranked_indices = score_candidates(all_words, extended_range=True, logger=logger)
+        ranked_indices = score_candidates(
+            all_words,
+            extended_range=True,
+            logger=logger,
+            song_meta=song_meta,
+        )
     if not ranked_indices:
         return None
     return ranked_indices[0]
@@ -1895,7 +2218,7 @@ def raw_spoiler(word, raw_index, q_start_sec=None):
         if abs(other_start - start) <= CONSENSUS_TIME_TOLERANCE_SEC:
             continue
         end = other_end if other_end is not None else other_start
-        if other_start >= q_start_sec and end <= cut:
+        if end > q_start_sec and other_start < cut:
             return True
     return False
 
@@ -2007,14 +2330,23 @@ def apply_question_punctuation(words, whisper_raw, punct_words):
     return words
 
 
-def select_general_question(all_words, allowed=None, prefer=None, logger=None):
+def select_general_question(
+    all_words,
+    allowed=None,
+    prefer=None,
+    logger=None,
+    song_meta="",
+    excluded_answers=None,
+):
     """Индекс слова-ответа для трека без текста или None.
 
     Тот же отбор, что в цикле ``generation_task`` для ветки без текста: рейтинг
-    ``score_candidates``, до пяти попыток, те же проверки. ``allowed`` — жёсткий
+    ``score_candidates``, перебор всех кандидатов в обычном и расширенном окне,
+    с запасным порогом длительности для коротких треков. ``allowed`` — жёсткий
     фильтр (согласие моделей). ``prefer`` — множество индексов, которые идут в
     рейтинге раньше, или список таких множеств по убыванию приоритета: индекс
-    попадает в первую группу, где он есть. Порядок внутри групп — рейтинг.
+    попадает в первую группу, где он есть, но клише с ``score < 0`` не
+    поднимаются выше здоровых кандидатов с ``score >= 0``.
     """
     if isinstance(prefer, (set, frozenset)):
         prefer = [prefer]
@@ -2029,51 +2361,89 @@ def select_general_question(all_words, allowed=None, prefer=None, logger=None):
     if not all_words or len(all_words) < 15:
         return None
 
-    def ranked(extended):
-        order = score_candidates(all_words, extended_range=extended, logger=logger)
-        if allowed is not None:
-            order = [idx for idx in order if idx in allowed]
-        if groups:
-            order = sorted(order, key=priority)
-        return order
+    excluded = {clean_word(ans) for ans in (excluded_answers or ()) if clean_word(ans)}
+    title_stems = extract_title_stems(song_meta)
 
-    tried = set()
-    for attempt in range(5):
-        # Первые две попытки — обычное окно позиции, дальше — расширенное. Если
-        # в обычном окне кандидаты кончились, идём к расширенному, а не сдаёмся:
-        # под фильтром согласия там бывает единственный годный вопрос.
-        fresh = [idx for idx in ranked(attempt >= 2) if idx not in tried]
-        if not fresh:
-            if attempt >= 2:
-                break
+    normal_pairs = _score_candidates_with_scores(
+        all_words,
+        extended_range=False,
+        logger=logger,
+        song_meta=song_meta,
+    )
+    extended_pairs = _score_candidates_with_scores(
+        all_words,
+        extended_range=True,
+        logger=logger,
+        song_meta=song_meta,
+    )
+
+    normal_map = {idx: sc for sc, idx in normal_pairs}
+    merged = dict(normal_map)
+    for sc, idx in extended_pairs:
+        if idx not in merged:
+            merged[idx] = sc
+
+    pool = []
+    for idx, sc in merged.items():
+        if allowed is not None and idx not in allowed:
             continue
-        target_idx = fresh[0]
-        tried.add(target_idx)
-        q_times, _a_times = calculate_timings(all_words, target_idx)
-        if (q_times[1] - q_times[0]) < MIN_QUESTION_DURATION_MS:
+        if excluded and clean_word(all_words[idx]["word"]) in excluded:
             continue
-        has_context, _reason = question_window_has_enough_context(
-            all_words, target_idx, q_times[0], q_times[1])
-        if not has_context:
-            continue
-        if check_spoiler_in_question(all_words, target_idx, q_times[0], q_times[1]):
-            continue
-        word = all_words[target_idx]
-        if target_idx > 0 and word["start"] - all_words[target_idx - 1]["end"] > 5.0:
-            continue
-        duration = word["end"] - word["start"]
-        if duration < 0.15 or duration > 5.0:
-            continue
-        if target_idx > 0 and word["start"] < all_words[target_idx - 1]["end"] - 0.05:
-            continue
-        return target_idx
+        is_title = bool(title_stems and _word_matches_title_stems(all_words[idx]["word"], title_stems))
+        pool.append((idx, sc, idx in normal_map, is_title))
+
+    pool.sort(
+        key=lambda item: (
+            0 if (item[1] > 0 and not item[3]) else 1,
+            0 if item[2] else 1,
+            priority(item[0]),
+            -item[1],
+            item[0],
+        )
+    )
+    candidates = [item[0] for item in pool]
+
+    if not candidates:
+        return None
+
+    for min_dur in (MIN_QUESTION_DURATION_MS, SHORT_TRACK_MIN_QUESTION_DURATION_MS):
+        for target_idx in candidates:
+            q_times, _a_times = calculate_timings(
+                all_words, target_idx, min_duration_ms=min_dur
+            )
+            if (q_times[1] - q_times[0]) < min_dur:
+                continue
+            has_context, _reason = question_window_has_enough_context(
+                all_words, target_idx, q_times[0], q_times[1]
+            )
+            if not has_context:
+                continue
+            if check_spoiler_in_question(all_words, target_idx, q_times[0], q_times[1]):
+                continue
+            word = all_words[target_idx]
+            if target_idx > 0 and word["start"] - all_words[target_idx - 1]["end"] > 5.0:
+                continue
+            duration = word["end"] - word["start"]
+            if duration < 0.15 or duration > 5.0:
+                continue
+            if target_idx > 0 and word["start"] < all_words[target_idx - 1]["end"] - 0.05:
+                continue
+            return target_idx
+
     return None
 
 
-def calculate_timings(all_words, target_idx, is_lyrics_mode=False, answer_line=""):
+def calculate_timings(
+    all_words,
+    target_idx,
+    is_lyrics_mode=False,
+    answer_line="",
+    min_duration_ms=None,
+):
     if not all_words or target_idx < 0 or target_idx >= len(all_words):
         return (0, 0), (0, 0)
 
+    min_dur = MIN_QUESTION_DURATION_MS if min_duration_ms is None else min_duration_ms
     target_word = all_words[target_idx]
     target_start_ms = int(target_word["start"] * 1000)
     cut_ms = max(0, target_start_ms - QUESTION_WORD_GUARD_MS)
@@ -2085,7 +2455,7 @@ def calculate_timings(all_words, target_idx, is_lyrics_mode=False, answer_line="
     for word in all_words:
         word_start_ms = int(word["start"] * 1000)
         duration_candidate = cut_ms - word_start_ms
-        if duration_candidate < MIN_QUESTION_DURATION_MS:
+        if duration_candidate < min_dur:
             break
 
         diff = abs(word_start_ms - raw_start_ms)
@@ -2094,8 +2464,22 @@ def calculate_timings(all_words, target_idx, is_lyrics_mode=False, answer_line="
             q_start_ms = max(0, word_start_ms - 100)
 
     q_end_ms = cut_ms
-    if (q_end_ms - q_start_ms) < MIN_QUESTION_DURATION_MS:
-        q_start_ms = max(0, cut_ms - 26000)
+    if (q_end_ms - q_start_ms) < min_dur:
+        if min_dur >= MIN_QUESTION_DURATION_MS:
+            q_start_ms = max(0, cut_ms - max(min_dur + 2000, 26000))
+        else:
+            q_start_ms = max(0, cut_ms - min_dur)
+
+    first_word_start_ms = None
+    for word in all_words[:target_idx]:
+        word_start_ms = int(word["start"] * 1000)
+        if word_start_ms >= q_start_ms:
+            first_word_start_ms = word_start_ms
+            break
+    if first_word_start_ms is not None and (first_word_start_ms - q_start_ms) > 3000:
+        snapped = max(0, first_word_start_ms - 250)
+        if (cut_ms - snapped) >= min_dur:
+            q_start_ms = snapped
 
     a_start_ms = max(0, target_start_ms - 5000)
     a_duration_ms = 15000
@@ -2177,16 +2561,19 @@ def _find_previous_lyrics_line(all_words, target_idx):
     if not (0 <= target_idx < len(all_words)):
         return ""
 
-    target_line_idx = all_words[target_idx].get("lyrics_line_idx")
+    target_word = all_words[target_idx]
+    target_line_idx = None if target_word.get("lyrics_line_unmatched") else target_word.get("lyrics_line_idx")
     if target_line_idx is None:
         return ""
 
     best_line_idx = None
     best_line_text = ""
     for idx in range(target_idx - 1, -1, -1):
+        if all_words[idx].get("lyrics_line_unmatched"):
+            continue
         line_idx = all_words[idx].get("lyrics_line_idx")
         line_text = _clean_lyrics_line_text(all_words[idx].get("lyrics_line", ""))
-        if line_idx is None or not line_text:
+        if line_idx is None or _is_non_lyric_line(line_text):
             continue
         if line_idx >= target_line_idx:
             continue
@@ -2207,7 +2594,10 @@ def _get_previous_official_lyrics_line(lyrics_text, answer_line_idx):
     if answer_line_idx >= len(lines):
         return ""
 
-    return lines[answer_line_idx - 1]
+    for prev_idx in range(answer_line_idx - 1, -1, -1):
+        if not _is_non_lyric_line(lines[prev_idx]):
+            return lines[prev_idx]
+    return ""
 
 
 def _should_break_general_context_line(previous_word, current_word):
@@ -2333,28 +2723,30 @@ def build_context_string(all_words, target_idx, **kwargs):
 
 
 def build_question_payload(question_id, context_str, answer_text, track_meta="", has_lyrics=False):
-    payload = {
+    return {
         "id": question_id,
         "type": "text",
         "question": context_str,
         "answer": answer_text,
         "options": [],
-        "track_meta": "",
+        "track_meta": str(track_meta or "").strip(),
+        "is_asr_track": not bool(has_lyrics),
     }
-    if track_meta and not has_lyrics:
-        payload["track_meta"] = track_meta
-    return payload
 
 
 qlogic = SimpleNamespace(
     QUESTION_WORD_GUARD_MS=QUESTION_WORD_GUARD_MS,
+    SHORT_TRACK_MIN_QUESTION_DURATION_MS=SHORT_TRACK_MIN_QUESTION_DURATION_MS,
+    align_words_with_lrc_timings=align_words_with_lrc_timings,
     build_context_string=build_context_string,
     calculate_timings=calculate_timings,
     get_algorithmic_choice=get_algorithmic_choice,
+    parse_lrc_timed_lines=parse_lrc_timed_lines,
     question_window_has_enough_context=question_window_has_enough_context,
     rank_lyrics_candidates=rank_lyrics_candidates,
     recover_segment_skipped_tokens=recover_segment_skipped_tokens,
     score_candidates=score_candidates,
+    select_general_question=select_general_question,
     select_word_from_lyrics_algorithmically=select_word_from_lyrics_algorithmically,
     should_keep_word_token=should_keep_word_token,
 )
@@ -2547,6 +2939,7 @@ def generation_task(game_id, token, urls, player_count=0):
 
         device = resolve_device()
         new_qs = []
+        used_answers = set()
         total = len(downloaded)
         generation_stats['total_tracks'] = total
         consensus_ready = None   # проверяется на первом треке без текста
@@ -2580,6 +2973,7 @@ def generation_task(game_id, token, urls, player_count=0):
                 track_t0 = time.time()
 
                 consensus = None
+                song_meta = file_data.get("meta", "")
                 if CONSENSUS_MODE == "on" and not has_lyrics:
                     if consensus_ready is None:
                         consensus_ready = gigaam_ready()
@@ -2588,7 +2982,12 @@ def generation_task(game_id, token, urls, player_count=0):
                         # отделения вокала. Вопрос только из подтверждённых слов.
                         log("🤝 Режим: СОГЛАСИЕ ТРЁХ МОДЕЛЕЙ (микс)")
                         try:
-                            consensus = run_consensus_pipeline(fpath, device)
+                            consensus = run_consensus_pipeline(
+                                fpath,
+                                device,
+                                song_meta=song_meta,
+                                excluded_answers=used_answers,
+                            )
                         except GigaamTrackError as e:
                             log(f"⚠️ GigaAM не распознал трек ({e}): он пойдёт старым путём")
                         except GigaamUnavailable as e:
@@ -2601,7 +3000,7 @@ def generation_task(game_id, token, urls, player_count=0):
                     if consensus is None:
                         generation_stats['consensus_unavailable'] += 1
                 if consensus is not None:
-                    write_consensus_log(game_id, fpath, file_data["meta"], consensus["record"])
+                    write_consensus_log(game_id, fpath, song_meta, consensus["record"])
                     log(f"⏱️ Согласие: {consensus['record']['elapsed_sec']}с | "
                         f"пул {consensus['record']['pool']} слов")
                     if consensus["target_idx"] is None:
@@ -2614,12 +3013,16 @@ def generation_task(game_id, token, urls, player_count=0):
                         continue
                     words = consensus["words"]
                     final_target_idx = consensus["target_idx"]
-                    q_times, a_times = qlogic.calculate_timings(words, final_target_idx)
+                    q_times = consensus.get("q_times")
+                    a_times = consensus.get("a_times")
+                    if not q_times or not a_times:
+                        q_times, a_times = qlogic.calculate_timings(words, final_target_idx)
                     used_method = "consensus"
                     generation_stats['consensus_success'] += 1
                     if consensus["record"]["fallback"]:
                         generation_stats['consensus_fallback'] += 1
                 else:
+                    release_whisper_models()
                     vocals_path = isolate_vocals(fpath)
                     if RELEASE_SEPARATOR_AFTER_ISOLATION:
                         release_separator()
@@ -2628,7 +3031,7 @@ def generation_task(game_id, token, urls, player_count=0):
                     words = process_audio_with_whisperx(
                         recognition_source,
                         device=device,
-                        song_meta=file_data["meta"],
+                        song_meta=song_meta,
                         official_lyrics=file_data["lyrics"]
                     )
 
@@ -2641,146 +3044,170 @@ def generation_task(game_id, token, urls, player_count=0):
                         continue
 
                     # 4. ВЫБОР СЛОВА: только алгоритмический пайплайн, без LLM
+                    unified_candidates = []
+                    seen_candidate_indices = set()
+
                     if has_lyrics:
                         log(f"📜 Режим: WHISPER + LYRICS ALGO (текст из {file_data['lyrics_source']})")
 
-                        # 4a. Совмещаем Whisper-таймкоды с точным текстом из lyrics
-                        words = align_words_to_lyrics(words, file_data["lyrics"])
-                        remapped_words, remap_stats = remap_words_to_official_by_line(words, file_data["lyrics"])
-                        if remap_stats["matched_line_count"] > 0:
-                            words = remapped_words
-                            log(
-                                "🔁 Line remap: "
-                                f"{remap_stats['matched_line_count']} lines, "
-                                f"{remap_stats['match_pct']:.1f}% words"
+                        # 4a. Сначала привязка по таймкодам LRC (без накопления сдвига)
+                        lrc_aligned = False
+                        if file_data.get("raw_lrc"):
+                            lrc_words, lrc_stats = align_words_with_lrc_timings(
+                                words, file_data["raw_lrc"]
                             )
+                            if lrc_stats["matched_line_count"] >= 3 and lrc_stats["match_pct"] >= 25.0:
+                                words = lrc_words
+                                lrc_aligned = True
+                                log(
+                                    "🎯 LRC align: "
+                                    f"{lrc_stats['matched_line_count']} lines, "
+                                    f"{lrc_stats['match_pct']:.1f}% words"
+                                )
 
-                        # 4b. Алгоритмический выбор рифмы из текста, таймкоды из Whisper
-                        target_idx, answer_line, answer_line_idx = qlogic.select_word_from_lyrics_algorithmically(
+                        if not lrc_aligned:
+                            words = align_words_to_lyrics(words, file_data["lyrics"])
+                            remapped_words, remap_stats = remap_words_to_official_by_line(
+                                words, file_data["lyrics"]
+                            )
+                            if remap_stats["matched_line_count"] > 0:
+                                words = remapped_words
+                                log(
+                                    "🔁 Line remap: "
+                                    f"{remap_stats['matched_line_count']} lines, "
+                                    f"{remap_stats['match_pct']:.1f}% words"
+                                )
+
+                        # 4b. Единый упорядоченный список кандидатов: сначала lyrics, затем общий алгоритм
+                        lyrics_ranked = qlogic.rank_lyrics_candidates(
                             file_data["lyrics"],
                             words,
                             logger=log,
+                            song_meta=song_meta,
                         )
-                        used_method = "lyrics_algo"
-
-                        if target_idx == -1:
-                            log("⚠️ Lyrics algo не нашёл кандидата, fallback на детерминированный общий алгоритм")
-                            target_idx = qlogic.get_algorithmic_choice(words, logger=log)
-                            used_method = "algo"
-                        else:
-                            generation_stats['lyrics_algo_success'] += 1
-
+                        for cand in lyrics_ranked:
+                            cid = cand["idx"]
+                            if cid not in seen_candidate_indices:
+                                seen_candidate_indices.add(cid)
+                                unified_candidates.append(
+                                    (cid, cand["line"], cand.get("line_idx"), "lyrics_algo")
+                                )
                     else:
-                        log(f"🎤 Режим: WHISPER + ALGO (текст не найден)")
+                        log("🎤 Режим: WHISPER + ALGO (текст не найден)")
 
-                        target_idx = qlogic.get_algorithmic_choice(words, logger=log)
-                        used_method = "algo"
+                    title_stems = extract_title_stems(song_meta)
+                    normal_algo_pairs = _score_candidates_with_scores(
+                        words,
+                        extended_range=False,
+                        logger=log,
+                        song_meta=song_meta,
+                    )
+                    extended_algo_pairs = _score_candidates_with_scores(
+                        words,
+                        extended_range=True,
+                        logger=log,
+                        song_meta=song_meta,
+                    )
+                    normal_algo_map = {cid: sc for sc, cid in normal_algo_pairs}
+                    merged_algo = dict(normal_algo_map)
+                    for sc, cid in extended_algo_pairs:
+                        if cid not in merged_algo:
+                            merged_algo[cid] = sc
+                    algo_pool = [
+                        (
+                            cid,
+                            sc,
+                            cid in normal_algo_map,
+                            bool(title_stems and _word_matches_title_stems(words[cid]["word"], title_stems)),
+                        )
+                        for cid, sc in merged_algo.items()
+                    ]
+                    algo_pool.sort(
+                        key=lambda item: (
+                            0 if (item[1] > 0 and not item[3]) else 1,
+                            0 if item[2] else 1,
+                            -item[1],
+                            item[0],
+                        )
+                    )
+                    for cid, _sc, _in_norm, _is_title in algo_pool:
+                        if cid not in seen_candidate_indices:
+                            seen_candidate_indices.add(cid)
+                            unified_candidates.append((cid, "", None, "algo"))
 
-                    if target_idx == -1 or target_idx is None:
+                    if not unified_candidates:
                         log("❌ Не удалось выбрать слово.")
                         continue
 
-                    if used_method == "algo":
-                        generation_stats['algo_success'] += 1
-
-                    # Пробуем найти слово с достаточным контекстом (до 5 попыток)
-                    tried_indices = set()
                     final_target_idx = None
-                    lyrics_ranked_candidates = None
+                    used_method = "algo"
+                    exclusion_passes = [used_answers, set()] if used_answers else [set()]
 
-                    for timing_attempt in range(5):
-                        if target_idx in tried_indices:
-                            extended = False
-                            if has_lyrics:
-                                if lyrics_ranked_candidates is None:
-                                    lyrics_ranked_candidates = qlogic.rank_lyrics_candidates(
-                                        file_data["lyrics"],
-                                        words,
-                                        logger=log,
-                                    )
-                                ranked = lyrics_ranked_candidates
-                            else:
-                                # После 2 попыток расширяем диапазон поиска
-                                extended = timing_attempt >= 2
-                                ranked = qlogic.score_candidates(words, extended_range=extended, logger=log)
-                            found_new = False
-                            for candidate_idx in ranked:
-                                if has_lyrics:
-                                    candidate_id = candidate_idx["idx"]
-                                else:
-                                    candidate_id = candidate_idx
-
-                                if candidate_id not in tried_indices:
-                                    target_idx = candidate_id
-                                    if has_lyrics:
-                                        answer_line = candidate_idx["line"]
-                                        answer_line_idx = candidate_idx.get("line_idx")
-                                    found_new = True
-                                    break
-                            if not found_new:
-                                if not has_lyrics and not extended:
-                                    # Обычное окно исчерпано — со следующей
-                                    # попытки ищем в расширенном.
+                    for excl_set in exclusion_passes:
+                        for min_dur in (MIN_QUESTION_DURATION_MS, SHORT_TRACK_MIN_QUESTION_DURATION_MS):
+                            for cand_idx, cand_line, cand_line_idx, cand_method in unified_candidates:
+                                if excl_set and clean_word(words[cand_idx]["word"]) in excl_set:
                                     continue
-                                break  # Все варианты исчерпаны
 
-                        tried_indices.add(target_idx)
-                        q_times, a_times = qlogic.calculate_timings(
-                            words,
-                            target_idx,
-                            is_lyrics_mode=has_lyrics,
-                            answer_line=answer_line,
-                        )
+                                q_times_cand, a_times_cand = qlogic.calculate_timings(
+                                    words,
+                                    cand_idx,
+                                    is_lyrics_mode=(has_lyrics and bool(cand_line)),
+                                    answer_line=cand_line,
+                                    min_duration_ms=min_dur,
+                                )
 
-                        # Проверка 1: достаточная длительность контекста
-                        if (q_times[1] - q_times[0]) < 20000:
-                            log(f"⚠️ Контекст короткий для '{words[target_idx]['word']}', пробуем другое слово... (попытка {timing_attempt + 1}/5)")
-                            continue
+                                # Проверка 1: достаточная длительность контекста
+                                if (q_times_cand[1] - q_times_cand[0]) < min_dur:
+                                    continue
 
-                        has_context, context_reason = qlogic.question_window_has_enough_context(
-                            words,
-                            target_idx,
-                            q_times[0],
-                            q_times[1],
-                        )
-                        if not has_context:
-                            log(
-                                f"⚠️ Контекст-проигрыш для '{words[target_idx]['word']}' "
-                                f"({context_reason}), пробуем другое... (попытка {timing_attempt + 1}/5)"
-                            )
-                            continue
+                                has_context, _context_reason = qlogic.question_window_has_enough_context(
+                                    words,
+                                    cand_idx,
+                                    q_times_cand[0],
+                                    q_times_cand[1],
+                                )
+                                if not has_context:
+                                    continue
 
-                        # Проверка 2: слово-ответ не должно звучать в аудио вопроса (spoiler)
-                        if check_spoiler_in_question(words, target_idx, q_times[0], q_times[1]):
-                            log(f"⚠️ Spoiler: '{words[target_idx]['word']}' звучит в аудио вопроса, пробуем другое... (попытка {timing_attempt + 1}/5)")
-                            continue
+                                # Проверка 2: слово-ответ не должно звучать в аудио вопроса (spoiler)
+                                if check_spoiler_in_question(
+                                    words, cand_idx, q_times_cand[0], q_times_cand[1]
+                                ):
+                                    continue
 
-                        # Проверка 3: пауза перед ответом не слишком большая (проигрыш)
-                        if target_idx > 0:
-                            gap_before = words[target_idx]['start'] - words[target_idx - 1]['end']
-                            if gap_before > 5.0:
-                                log(f"⚠️ Большая пауза ({gap_before:.1f}с) перед '{words[target_idx]['word']}', пробуем другое... (попытка {timing_attempt + 1}/5)")
-                                continue
+                                # Проверка 3: пауза перед ответом не слишком большая (проигрыш)
+                                if cand_idx > 0:
+                                    gap_before = words[cand_idx]['start'] - words[cand_idx - 1]['end']
+                                    if gap_before > 5.0:
+                                        continue
 
-                        # Проверка 4: таймкоды не сжаты (слово должно длиться >0.15с)
-                        word_duration = words[target_idx]['end'] - words[target_idx]['start']
-                        if word_duration < 0.15:
-                            log(f"⚠️ Сжатый таймкод ({word_duration:.2f}с) для '{words[target_idx]['word']}', пробуем другое... (попытка {timing_attempt + 1}/5)")
-                            continue
+                                # Проверка 4-5: таймкоды не сжаты и не раздуты
+                                word_duration = words[cand_idx]['end'] - words[cand_idx]['start']
+                                if word_duration < 0.15 or word_duration > 5.0:
+                                    continue
 
-                        # Проверка 5: таймкод не раздут (>5с на одно слово = баг alignment)
-                        if word_duration > 5.0:
-                            log(f"⚠️ Раздутый таймкод ({word_duration:.1f}с) для '{words[target_idx]['word']}', пробуем другое... (попытка {timing_attempt + 1}/5)")
-                            continue
+                                # Проверка 6: нет перекрытия с предыдущим словом
+                                if cand_idx > 0 and words[cand_idx]['start'] < words[cand_idx - 1]['end'] - 0.05:
+                                    continue
 
-                        # Проверка 6: нет перекрытия с соседними словами
-                        if target_idx > 0 and words[target_idx]['start'] < words[target_idx - 1]['end'] - 0.05:
-                            log(f"⚠️ Перекрытие с предыдущим словом для '{words[target_idx]['word']}', пробуем другое... (попытка {timing_attempt + 1}/5)")
-                            continue
+                                # Все проверки пройдены
+                                final_target_idx = cand_idx
+                                answer_line = cand_line
+                                answer_line_idx = cand_line_idx
+                                q_times, a_times = q_times_cand, a_times_cand
+                                used_method = cand_method
+                                break
+                            if final_target_idx is not None:
+                                break
+                        if final_target_idx is not None:
+                            break
 
-                        # Все проверки пройдены
-                        final_target_idx = target_idx
-                        break
+                    if final_target_idx is not None:
+                        if used_method == "lyrics_algo":
+                            generation_stats['lyrics_algo_success'] += 1
+                        else:
+                            generation_stats['algo_success'] += 1
 
 
                 if final_target_idx is None:
@@ -2834,6 +3261,7 @@ def generation_task(game_id, token, urls, player_count=0):
                 if player_count:
                     track_id = os.path.splitext(os.path.basename(fpath))[0]
                     question_groups[owners[track_id]].append(new_qs[-1])
+                used_answers.add(clean_word(answer_text))
                 generation_stats['questions_created'] += 1
                 log(f"✅ [{used_method.upper()}] Ответ: {answer_text}")
                 
@@ -2856,6 +3284,8 @@ def generation_task(game_id, token, urls, player_count=0):
             log(f'🔀 Вопросы перемешаны по {player_count} игрокам.')
             if adjacent:
                 log(f'⚠️ После дублей и пропусков осталось неравное число вопросов: соседств одного игрока {adjacent}. Все вопросы сохранены.')
+        elif len(new_qs) > 2:
+            new_qs = avoid_adjacent_artists(new_qs)
 
         with open(game_json_file, 'w', encoding='utf-8') as f:
             json.dump(new_qs, f, ensure_ascii=False, indent=4)
@@ -2885,8 +3315,12 @@ def generation_task(game_id, token, urls, player_count=0):
         log(f"FATAL: {e}")
         logger.exception("Generation task failed")
     finally:
-        # Освобождаем кэшированную модель Separator. Сбой CUDA здесь не должен
+        # Освобождаем кэшированные модели WhisperX и Separator. Сбой CUDA здесь не должен
         # отменять уборку ниже.
+        try:
+            release_whisper_models()
+        except Exception as e:
+            logger.warning(f"release_whisper_models: {e}")
         try:
             release_separator()
         except Exception as e:
@@ -2899,6 +3333,22 @@ def generation_task(game_id, token, urls, player_count=0):
         with job_status_lock:
             job_status["is_busy"] = False
             job_status["status"] = "finished"
+
+_WHISPER_MODEL_CACHE = {}
+_ALIGN_MODEL_CACHE = {}
+
+
+def release_whisper_models():
+    """Освобождает кэшированные модели WhisperX и alignment из памяти."""
+    had_models = bool(_WHISPER_MODEL_CACHE or _ALIGN_MODEL_CACHE)
+    _WHISPER_MODEL_CACHE.clear()
+    _ALIGN_MODEL_CACHE.clear()
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    if had_models:
+        log("🗑️ WhisperX модели освобождены из памяти")
+
 
 def process_audio_with_whisperx(audio_path, device="cpu", song_meta="", official_lyrics="",
                                 use_prompt=True, raw_words_out=None, raise_errors=False):
@@ -2913,7 +3363,6 @@ def process_audio_with_whisperx(audio_path, device="cpu", song_meta="", official
     список (в режиме согласия пустой список выглядел бы как «нет согласия»).
     """
     try:
-        log(f"loading model {WHISPER_SIZE} on {device}...")
         tuning = get_runtime_tuning(device)
 
         music_vad_options = {
@@ -2959,16 +3408,46 @@ def process_audio_with_whisperx(audio_path, device="cpu", song_meta="", official
             "word_timestamps": True
         }
 
-        # 8845HS: 8 ядер / 16 потоков, 29GB RAM — можно увеличить параллелизм
-        model = whisperx.load_model(
-            WHISPER_SIZE,
-            device,
-            compute_type=whisper_compute_type(device),
-            language="ru",
-            vad_options=music_vad_options,
-            asr_options=asr_options,
-            threads=tuning["whisper_threads"]
-        )
+        compute_type = whisper_compute_type(device)
+        if not use_prompt:
+            model_key = (device, compute_type, "")
+            model = _WHISPER_MODEL_CACHE.get(model_key)
+            if model is None:
+                if _WHISPER_MODEL_CACHE:
+                    _WHISPER_MODEL_CACHE.clear()
+                    gc.collect()
+                    if device == "cuda":
+                        torch.cuda.empty_cache()
+                log(f"loading model {WHISPER_SIZE} on {device}...")
+                # 8845HS: 8 ядер / 16 потоков, 29GB RAM — можно увеличить параллелизм
+                model = whisperx.load_model(
+                    WHISPER_SIZE,
+                    device,
+                    compute_type=compute_type,
+                    language="ru",
+                    vad_options=music_vad_options,
+                    asr_options=asr_options,
+                    threads=tuning["whisper_threads"]
+                )
+                _WHISPER_MODEL_CACHE[model_key] = model
+            else:
+                log(f"♻️ Кэш WhisperX ({WHISPER_SIZE} on {device})")
+        else:
+            if _WHISPER_MODEL_CACHE:
+                _WHISPER_MODEL_CACHE.clear()
+                gc.collect()
+                if device == "cuda":
+                    torch.cuda.empty_cache()
+            log(f"loading model {WHISPER_SIZE} on {device}...")
+            model = whisperx.load_model(
+                WHISPER_SIZE,
+                device,
+                compute_type=compute_type,
+                language="ru",
+                vad_options=music_vad_options,
+                asr_options=asr_options,
+                threads=tuning["whisper_threads"]
+            )
 
         audio = whisperx.load_audio(audio_path)
 
@@ -2978,6 +3457,15 @@ def process_audio_with_whisperx(audio_path, device="cpu", song_meta="", official
             language="ru",
             task="transcribe"
         )
+
+        # Сбрасываем локальную ссылку: для use_prompt=True модель освобождается
+        # сразу до alignment; для use_prompt=False единственная ссылка остаётся в
+        # _WHISPER_MODEL_CACHE, чтобы release_whisper_models() реально освободил VRAM.
+        model = None
+        if use_prompt:
+            gc.collect()
+            if device == "cuda":
+                torch.cuda.empty_cache()
         
         raw_segments = result["segments"]
 
@@ -2990,29 +3478,48 @@ def process_audio_with_whisperx(audio_path, device="cpu", song_meta="", official
                 continue
             filtered_segments.append(seg)
 
-        del model
-        gc.collect()
-        if device == "cuda": torch.cuda.empty_cache()
+        def _run_align():
+            align_key = (result["language"], device)
+            cached_align = _ALIGN_MODEL_CACHE.get(align_key)
+            if cached_align is None:
+                model_a, metadata_a = whisperx.load_align_model(language_code=result["language"], device=device)
+                _ALIGN_MODEL_CACHE[align_key] = (model_a, metadata_a)
+            else:
+                model_a, metadata_a = cached_align
+            return whisperx.align(
+                filtered_segments,
+                model_a,
+                metadata_a,
+                audio,
+                device,
+                return_char_alignments=False,
+            )
 
         log("Aligning audio...")
-        model_a = None
-        metadata_a = None
+        align_runtime_error = None
+        segments_to_process = filtered_segments
         try:
-            model_a, metadata_a = whisperx.load_align_model(language_code=result["language"], device=device)
-            aligned_result = whisperx.align(filtered_segments, model_a, metadata_a, audio, device, return_char_alignments=False)
+            aligned_result = _run_align()
             segments_to_process = aligned_result["segments"]
+        except RuntimeError as e:
+            align_runtime_error = str(e)
         except Exception as e:
             log(f"⚠️ Ошибка Alignment: {e}. Используем сырые сегменты.")
-            segments_to_process = filtered_segments
-        finally:
-            # Гарантированная очистка модели и метаданных
-            if model_a is not None:
-                del model_a
-            if metadata_a is not None:
-                del metadata_a
+
+        if align_runtime_error is not None:
+            # Выходим из except до освобождения VRAM: иначе e.__traceback__
+            # удерживает кадр _run_align с прежней моделью wav2vec2 на GPU.
+            log(f"⚠️ Ошибка Alignment ({align_runtime_error}): освобождаю кэш WhisperX и повторяю...")
+            release_whisper_models()
             gc.collect()
             if device == "cuda":
                 torch.cuda.empty_cache()
+            try:
+                aligned_result = _run_align()
+                segments_to_process = aligned_result["segments"]
+            except Exception as retry_e:
+                log(f"⚠️ Повтор Alignment не удался: {retry_e}. Используем сырые сегменты.")
+                segments_to_process = filtered_segments
 
         # Освобождаем аудио-буфер после завершения всех операций с ним
         del audio
@@ -3265,64 +3772,124 @@ def _consensus_info(recognized):
     return map_tiers_to_words(raw_info, recognized["whisper"], recognized["words"])
 
 
-def run_consensus_pipeline(audio_path, device):
+def run_consensus_pipeline(audio_path, device, song_meta="", excluded_answers=None):
     """Вопрос для трека без текста по согласию трёх моделей на миксе.
 
     Модели слушают 16 кГц моно wav из исходного микса (prepare_asr_audio). Если
-    ни одна модель не слышит слов — это инструментал, и трек пропускается сразу.
-    Если на миксе не осталось ни одного годного вопроса — BS-RoFormer и тот же
-    отбор на отделённом вокале, но кандидат принимается, только если хотя бы две
-    модели из трёх слышат это слово и на миксе: игрок слушает микс, а не вокал.
-    Иначе трек пропускается. Текст вопроса — слова WhisperX со знаками и
-    строками по GigaAM RNN-T (apply_question_punctuation).
+    на миксе мало слов (< 15) или не осталось годного вопроса — пробуем
+    BS-RoFormer и тот же отбор на отделённом вокале. Только если и на вокале
+    меньше 15 слов, трек объявляется инструменталом. Текст вопроса — слова
+    WhisperX со знаками и строками по GigaAM RNN-T (apply_question_punctuation).
     """
     t0 = time.time()
     mix = _recognize_for_consensus(prepare_asr_audio(audio_path), device)
     mix_lists = [mix["whisper"], mix["gigaam_ctc"], mix["gigaam_rnnt"]]
-    record = {"fallback": False}
-    if max(len(model_words) for model_words in mix_lists) < 15:
-        record.update({"pool": 0, "skip_reason": "Почти нет слов (похоже, инструментал)",
-                       "elapsed_sec": round(time.time() - t0, 1)})
-        return {"words": mix["words"], "target_idx": None, "record": record}
+    mix_low_words = max(len(model_words) for model_words in mix_lists) < 15
+    record = {"fallback": False, "pool": 0}
 
     # Спойлер проверяется по сырым словам всех трёх моделей на миксе: в
     # отфильтрованном списке WhisperX повтор ответа мог выпасть по уверенности.
     raw_index = raw_word_index(mix_lists)
     source, words = mix, mix["words"]
-    info = _consensus_info(mix)
-    allowed, prefer = consensus_candidates(info, words, raw_index=raw_index)
-    target_idx = select_general_question(words, allowed=allowed, prefer=prefer)
-    record.update({
-        "pool": len(info),
-        "pool_a": sum(1 for value in info.values() if value[0] == "A"),
-        "pool_phrase_end": sum(1 for value in info.values() if value[1]),
-        "pool_phrase_start": sum(1 for value in info.values() if value[2]),
-    })
+    info = {}
+    target_idx = None
+
+    if not mix_low_words:
+        info = _consensus_info(mix)
+        allowed, prefer = consensus_candidates(info, words, raw_index=raw_index)
+        target_idx = select_general_question(
+            words,
+            allowed=allowed,
+            prefer=prefer,
+            song_meta=song_meta,
+            excluded_answers=excluded_answers,
+        )
+        if target_idx is None and excluded_answers:
+            target_idx = select_general_question(
+                words,
+                allowed=allowed,
+                prefer=prefer,
+                song_meta=song_meta,
+                excluded_answers=None,
+            )
+        record.update({
+            "pool": len(info),
+            "pool_a": sum(1 for value in info.values() if value[0] == "A"),
+            "pool_phrase_end": sum(1 for value in info.values() if value[1]),
+            "pool_phrase_start": sum(1 for value in info.values() if value[2]),
+        })
 
     if target_idx is None:
         record["fallback"] = True
-        # Mel-Band мог остаться в кеше после треков с текстом: две модели
-        # разделения сразу в видеопамяти рядом с WhisperX и GigaAM — лишнее.
+        # Освобождаем кэшированные модели перед запуском BS-RoFormer, чтобы не
+        # переполнить видеопамять.
+        release_whisper_models()
         release_separator()
         vocals_path = isolate_vocals_bs(audio_path)
         if vocals_path:
             vocals = _recognize_for_consensus(prepare_asr_audio(vocals_path), device)
-            vocal_info = {
-                i: value for i, value in _consensus_info(vocals).items()
-                if mix_support(vocals["words"][i], mix_lists) >= 2
-            }
+            vocal_lists = [vocals["whisper"], vocals["gigaam_ctc"], vocals["gigaam_rnnt"]]
+            if max(len(model_words) for model_words in vocal_lists) < 15:
+                record.update({
+                    "skip_reason": "Почти нет слов (похоже, инструментал)",
+                    "elapsed_sec": round(time.time() - t0, 1),
+                })
+                return {"words": vocals["words"], "target_idx": None, "record": record}
+
+            raw_vocal_info = _consensus_info(vocals)
+            if mix_low_words:
+                vocal_info = {
+                    i: value for i, value in raw_vocal_info.items()
+                    if value[0] == "A" or mix_support(vocals["words"][i], mix_lists) >= 1
+                }
+            else:
+                vocal_info = {
+                    i: value for i, value in raw_vocal_info.items()
+                    if mix_support(vocals["words"][i], mix_lists) >= 2
+                }
             record["fallback_pool"] = len(vocal_info)
+            vocal_raw_index = raw_word_index(mix_lists + vocal_lists)
             vocal_allowed, vocal_prefer = consensus_candidates(
-                vocal_info, vocals["words"], raw_index=raw_index)
+                vocal_info, vocals["words"], raw_index=vocal_raw_index)
             fallback_idx = select_general_question(
-                vocals["words"], allowed=vocal_allowed, prefer=vocal_prefer)
+                vocals["words"],
+                allowed=vocal_allowed,
+                prefer=vocal_prefer,
+                song_meta=song_meta,
+                excluded_answers=excluded_answers,
+            )
+            if fallback_idx is None and excluded_answers:
+                fallback_idx = select_general_question(
+                    vocals["words"],
+                    allowed=vocal_allowed,
+                    prefer=vocal_prefer,
+                    song_meta=song_meta,
+                    excluded_answers=None,
+                )
             if fallback_idx is not None:
                 source, words, info, target_idx = vocals, vocals["words"], vocal_info, fallback_idx
+        elif mix_low_words:
+            record.update({
+                "skip_reason": "Почти нет слов (похоже, инструментал)",
+                "elapsed_sec": round(time.time() - t0, 1),
+            })
+            return {"words": mix["words"], "target_idx": None, "record": record}
 
+    q_times = None
+    a_times = None
     if target_idx is not None:
         apply_question_punctuation(words, source["whisper"], source["gigaam_rnnt"])
         word = words[target_idx]
         q_times, a_times = calculate_timings(words, target_idx)
+        if (
+            (q_times[1] - q_times[0]) < MIN_QUESTION_DURATION_MS
+            or not question_window_has_enough_context(words, target_idx, q_times[0], q_times[1])[0]
+        ):
+            q_times, a_times = calculate_timings(
+                words,
+                target_idx,
+                min_duration_ms=SHORT_TRACK_MIN_QUESTION_DURATION_MS,
+            )
         record.update({
             "answer": clean_word(word["word"]),
             "start": word["start"],
@@ -3334,7 +3901,11 @@ def run_consensus_pipeline(audio_path, device):
             "answer_ms": list(a_times),
         })
     record["elapsed_sec"] = round(time.time() - t0, 1)
-    return {"words": words, "target_idx": target_idx, "record": record}
+    result = {"words": words, "target_idx": target_idx, "record": record}
+    if q_times is not None and a_times is not None:
+        result["q_times"] = q_times
+        result["a_times"] = a_times
+    return result
 
 
 def write_consensus_log(game_id, audio_path, song_meta, record):
@@ -3360,26 +3931,41 @@ def write_consensus_log(game_id, audio_path, song_meta, record):
 
 def check_spoiler_in_question(all_words, target_idx, q_start_ms, q_end_ms):
     """
-    Проверяет, не звучит ли слово-ответ в аудио вопроса (spoiler).
+    Проверяет, не звучит ли слово-ответ (или его близкий омофон перед срезом)
+    в аудио вопроса (spoiler).
     Возвращает True если есть spoiler, False если всё ок.
     """
     if target_idx < 0 or target_idx >= len(all_words):
         return True  # Некорректный индекс = spoiler
 
     answer_clean = clean_word(all_words[target_idx]['word'])
+    if not answer_clean:
+        return True
+    recent_start_ms = max(q_start_ms, q_end_ms - 6000)
 
-    # Проверяем все вхождения этого слова
+    # Проверяем все вхождения этого слова и близкие омофоны перед срезом
     for i, w in enumerate(all_words):
         if i == target_idx:
             continue  # Пропускаем само целевое слово
 
-        if clean_word(w['word']) == answer_clean:
-            word_start_ms = int(w['start'] * 1000)
-            word_end_ms = int(w['end'] * 1000)
+        w_clean = clean_word(w['word'])
+        if not w_clean:
+            continue
+        word_start_ms = int(w['start'] * 1000)
+        word_end_ms = int(w['end'] * 1000)
 
-            # Если слово попадает в диапазон аудио вопроса — это spoiler
-            if word_start_ms >= q_start_ms and word_end_ms <= q_end_ms:
+        if w_clean == answer_clean:
+            # Любое пересечение с диапазоном аудио вопроса — это spoiler
+            if word_end_ms > q_start_ms and word_start_ms < q_end_ms:
                 return True
+        elif (
+            len(answer_clean) >= 4
+            and len(w_clean) >= 4
+            and word_end_ms > recent_start_ms
+            and word_start_ms < q_end_ms
+            and _levenshtein_ratio(w_clean, answer_clean) >= 0.80
+        ):
+            return True
 
     return False
 

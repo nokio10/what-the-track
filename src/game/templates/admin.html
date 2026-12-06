@@ -502,7 +502,15 @@
         // Пароль уходит уже при подключении (auth): вход готов раньше первого
         // события, и клики, накопленные за время разрыва, не отклоняются.
         const socket = typeof io === 'function'
-            ? io({auth: (cb) => cb({admin: true, key: getAdminKey()})})
+            ? io({
+                reconnection: true,
+                reconnectionDelay: 1000,
+                reconnectionDelayMax: 5000,
+                reconnectionAttempts: Infinity,
+                timeout: 20000,
+                transports: ['polling', 'websocket'],
+                auth: (cb) => cb({admin: true, key: getAdminKey()})
+            })
             : createUnavailableSocket();
         const audio = document.getElementById('adminAudio');
         let animationFrameId;
@@ -611,6 +619,7 @@
 
         window.givePoint = function(playerId) { socket.emit('admin_give_point', {id: playerId}); }
         window.takePoint = function(playerId) { socket.emit('admin_take_point', {id: playerId}); }
+        window.acceptPlayerAnswer = function(playerName) { socket.emit('admin_accept_answer', {name: playerName}); };
         window.removePlayer = function(playerId, playerName) {
             const msg = currentLang === 'en'
                 ? `Remove player "${playerName}" from the game?`
@@ -803,6 +812,16 @@
                 ansDiv.appendChild(icon);
                 card.appendChild(nameDiv);
                 card.appendChild(ansDiv);
+                if (!r.is_correct && r.answer) {
+                    const acceptBtn = document.createElement('button');
+                    acceptBtn.type = 'button';
+                    acceptBtn.className = 'btn btn-sm btn-purple-ghost mt-2 py-0 px-2';
+                    acceptBtn.style.fontSize = '0.75rem';
+                    acceptBtn.textContent = '+2';
+                    acceptBtn.title = 'Засчитать ответ (+2)';
+                    acceptBtn.onclick = () => acceptPlayerAnswer(r.name);
+                    card.appendChild(acceptBtn);
+                }
                 col.appendChild(card);
                 wall.appendChild(col);
             });

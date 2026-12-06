@@ -12,6 +12,9 @@ CONSTANT_NAMES = {
 
 SYMBOL_NAMES = {
     "normalize_answer_strict",
+    "_damerau_levenshtein",
+    "is_answer_match",
+    "_is_asr_question",
     "validate_player_answer_text",
     "is_valid_game_id",
     "online_players",

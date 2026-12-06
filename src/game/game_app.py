@@ -64,7 +64,55 @@ def pick_vip_sid(players):
 def normalize_answer_strict(text):
     if not text: return ""
     text = text.lower().replace('ё', 'е')
-    return re.sub(r'[^\w]', '', text)
+    return re.sub(r'[^\w]|_', '', text)
+
+
+def _damerau_levenshtein(a, b):
+    """Optimal string alignment distance supporting insert/delete/substitute and adjacent transposition."""
+    if a == b:
+        return 0
+    la, lb = len(a), len(b)
+    if la == 0:
+        return lb
+    if lb == 0:
+        return la
+    d = [[0] * (lb + 1) for _ in range(la + 1)]
+    for i in range(la + 1):
+        d[i][0] = i
+    for j in range(lb + 1):
+        d[0][j] = j
+    for i in range(1, la + 1):
+        for j in range(1, lb + 1):
+            cost = 0 if a[i - 1] == b[j - 1] else 1
+            val = min(
+                d[i - 1][j] + 1,
+                d[i][j - 1] + 1,
+                d[i - 1][j - 1] + cost,
+            )
+            if i > 1 and j > 1 and a[i - 1] == b[j - 2] and a[i - 2] == b[j - 1]:
+                val = min(val, d[i - 2][j - 2] + 1)
+            d[i][j] = val
+    return d[la][lb]
+
+
+def is_answer_match(user_text, correct_text):
+    u = normalize_answer_strict(user_text)
+    c = normalize_answer_strict(correct_text)
+    if not u or not c:
+        return False
+    if u == c:
+        return True
+    if len(c) >= 6 and len(u) >= 5 and u[0] == c[0] and u[-1] == c[-1] and _damerau_levenshtein(u, c) <= 1:
+        return True
+    return False
+
+
+def _is_asr_question(q):
+    if not isinstance(q, dict):
+        return False
+    if 'is_asr_track' in q:
+        return bool(q.get('is_asr_track'))
+    return bool(q.get('track_meta'))
 
 # --- СОСТОЯНИЕ ИГРЫ ---
 def validate_player_answer_text(text):
@@ -86,6 +134,7 @@ class GameState:
         self.final_results = None
         self.next_allowed = False   # аудио ответа дослушано: VIP может листать
         self.last_reveal = None     # показанный ответ — для тех, кто вернулся во время показа
+        self.round_token = 0        # счётчик раундов — отсекает устаревший таймер _auto_show
 
 game = GameState()
 # Обработчики Socket.IO в режиме threading выполняются параллельно, а состояние
@@ -93,6 +142,99 @@ game = GameState()
 # время показа ответа обрывал цикл по игрокам.
 state_lock = threading.RLock()
 admin_sids = set()
+
+
+def _state_file_path():
+    return os.path.join(MEDIA_ROOT, '_active_game_state.json')
+
+
+def _save_game_state_locked():
+    path = _state_file_path()
+    tmp_path = os.path.join(MEDIA_ROOT, '_active_game_state.tmp.json')
+    payload = {
+        'game_id': game.game_id,
+        'is_active': game.is_active,
+        'current_q_index': game.current_q_index,
+        'questions': game.questions,
+        'players': game.players,
+        'current_phase': game.current_phase,
+        'inputs_enabled': game.inputs_enabled,
+        'final_results': game.final_results,
+        'next_allowed': game.next_allowed,
+        'last_reveal': game.last_reveal,
+        'round_token': game.round_token,
+    }
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(tmp_path, 'w', encoding='utf-8') as f:
+            json.dump(payload, f, ensure_ascii=False)
+        os.replace(tmp_path, path)
+    except (OSError, ValueError, TypeError):
+        try:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        except OSError:
+            pass
+
+
+def _clear_game_state_file():
+    path = _state_file_path()
+    try:
+        if os.path.exists(path):
+            os.remove(path)
+    except OSError:
+        pass
+
+
+def _load_game_state_on_startup():
+    try:
+        path = _state_file_path()
+        if not os.path.exists(path):
+            return False
+        with open(path, 'r', encoding='utf-8') as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            return False
+
+        current_q_index = int(data.get('current_q_index', -1))
+        round_token = int(data.get('round_token', 0))
+        qs = data.get('questions')
+        questions = qs if isinstance(qs, list) else []
+
+        restored_players = {}
+        raw_players = data.get('players')
+        if isinstance(raw_players, dict):
+            items = list(raw_players.values())
+        elif isinstance(raw_players, list):
+            items = raw_players
+        else:
+            items = []
+
+        for idx, p in enumerate(items):
+            if not isinstance(p, dict) or not p.get('name'):
+                continue
+            entry = dict(p)
+            entry['name'] = str(p['name'])
+            entry['score'] = int(p.get('score', 0))
+            entry['player_id'] = str(p.get('player_id') or '')
+            entry['online'] = False
+            restored_players[f"offline:{idx}"] = entry
+
+        with state_lock:
+            game.game_id = data.get('game_id')
+            game.is_active = bool(data.get('is_active', False))
+            game.current_q_index = current_q_index
+            game.questions = questions
+            game.players = restored_players
+            game.current_phase = data.get('current_phase', 'idle')
+            game.inputs_enabled = bool(data.get('inputs_enabled', False))
+            game.final_results = data.get('final_results')
+            game.next_allowed = bool(data.get('next_allowed', False))
+            game.last_reveal = data.get('last_reveal')
+            game.round_token = round_token
+        return True
+    except (OSError, ValueError, TypeError, KeyError):
+        return False
 
 
 def admin_only(handler):
@@ -151,9 +293,10 @@ def on_join(data):
             break
 
         prev = game.players.get(old_sid) if old_sid else None
+        canonical_name = prev['name'] if prev else name
         prev_answer = prev.get('last_answer') if prev else None
         entry = {
-            'name': name,
+            'name': canonical_name,
             'score': prev['score'] if prev else 0,
             'last_answer': prev_answer,  # Сохраняем предыдущий ответ при переподключении
             'player_id': player_id or (prev.get('player_id') if prev else ''),
@@ -168,11 +311,12 @@ def on_join(data):
                             for sid, p in game.players.items()}
         else:
             game.players[request.sid] = entry
+        _save_game_state_locked()
 
     join_room('players')
     # Имя — как его сохранил сервер (обрезано до MAX_PLAYER_NAME_LENGTH): по нему
     # клиент находит себя в таблице и среди победителей.
-    emit('join_success', {'game_id': game.game_id, 'name': name}, to=request.sid)
+    emit('join_success', {'game_id': game.game_id, 'name': canonical_name}, to=request.sid)
 
     with state_lock:
         # Отправляем полное состояние игры переподключившемуся игроку
@@ -187,14 +331,14 @@ def on_join(data):
                 'total': len(game.questions),
                 'question': current_q.get('question', ''),
                 'type': current_q.get('type', 'text'),
-                'track_meta': current_q.get('track_meta', ''),
+                'is_asr_track': _is_asr_question(current_q),
             }, to=request.sid)
         elif game.current_phase == 'answer' and game.last_reveal:
             emit('show_answer_client', {
                 **game.last_reveal,
                 'leaderboard': _leaderboard(),
                 'vip_id': pick_vip_sid(game.players),
-                'my_delta': game.last_reveal['deltas'].get(name, 0),
+                'my_delta': game.last_reveal['deltas'].get(canonical_name, 0),
             }, to=request.sid)
             if game.next_allowed:
                 # Всем: вернулся VIP — кнопка снова у него, у временного VIP пропадает.
@@ -220,6 +364,12 @@ def admin_create():
         game.is_active = False
         game.players = {}
         game.current_phase = 'idle'
+        game.inputs_enabled = False
+        game.final_results = None
+        game.next_allowed = False
+        game.last_reveal = None
+        game.round_token += 1
+        _save_game_state_locked()
         socketio.emit('game_reset', to='players')
         _broadcast_admin_info()
 
@@ -235,6 +385,12 @@ def admin_start_round():
         game.is_active = True
         game.current_q_index = -1
         game.current_phase = 'idle'
+        game.inputs_enabled = False
+        game.final_results = None
+        game.next_allowed = False
+        game.last_reveal = None
+        game.round_token += 1
+        _save_game_state_locked()
         _broadcast_admin_info()
 
 @socketio.on('admin_hard_reset')
@@ -249,7 +405,14 @@ def _hard_reset():
     game.questions = []
     game.players = {}
     game.is_active = False
+    game.current_q_index = -1
     game.current_phase = 'idle'
+    game.inputs_enabled = False
+    game.final_results = None
+    game.next_allowed = False
+    game.last_reveal = None
+    game.round_token += 1
+    _clear_game_state_file()
     socketio.emit('game_reset', to='players')
     _broadcast_admin_info()
 
@@ -325,6 +488,7 @@ def poll_generator_task():
         if status == 'finished':
             with state_lock:
                 game.questions = load_game_questions(game.game_id)
+                _save_game_state_locked()
             socketio.emit('gen_finished', {'ok': True}, to='admin_room')
             _broadcast_admin_info()
             break
@@ -364,6 +528,7 @@ def _advance_question(from_index=None):
 
 def _advance_question_locked():
     game.current_q_index += 1
+    game.round_token += 1
     game.next_allowed = False
     game.last_reveal = None
     if game.current_q_index >= len(game.questions):
@@ -380,12 +545,13 @@ def _advance_question_locked():
             'type': 'text',
             'question': q['question'],
             'index': game.current_q_index + 1,
-            'track_meta': q.get('track_meta', ''),
+            'is_asr_track': _is_asr_question(q),
         }, to='players')
 
         # ВАЖНО: Отправляем в admin_room, чтобы играло у админа, даже если нажал игрок
         socketio.emit('play_audio', {'file': audio_url}, to='admin_room')
 
+        _save_game_state_locked()
         _broadcast_admin_info()
 
 @socketio.on('admin_repeat_question')
@@ -405,12 +571,14 @@ def admin_audio_finished():
         # 1. Если закончился ВОПРОС -> Разрешаем отвечать
         if game.current_phase == 'question':
             game.inputs_enabled = True
+            _save_game_state_locked()
             socketio.emit('allow_answers', to='players')
 
         # 2. Если закончился ОТВЕТ -> Разрешаем VIP игроку нажать "Далее".
         # VIP — текущий: прежний мог уйти после показа ответа.
         elif game.current_phase == 'answer':
             game.next_allowed = True
+            _save_game_state_locked()
             socketio.emit('allow_next_question', {'vip_id': pick_vip_sid(game.players)},
                           to='players')
 
@@ -432,6 +600,7 @@ def on_answer(data):
             }, to=request.sid)
             return
         game.players[request.sid]['last_answer'] = answer_text
+        _save_game_state_locked()
         _broadcast_admin_info()
         _maybe_auto_show_locked()
 
@@ -448,7 +617,7 @@ def _maybe_auto_show_locked():
     if waiting and all(p['last_answer'] for p in waiting.values()):
         game.inputs_enabled = False
         socketio.emit('start_timer', {'seconds': 3}, to='players')
-        socketio.start_background_task(_auto_show, game.current_q_index)
+        socketio.start_background_task(_auto_show, game.current_q_index, game.round_token)
 
 
 def _after_player_left_locked(was_vip):
@@ -458,12 +627,14 @@ def _after_player_left_locked(was_vip):
         socketio.emit('allow_next_question', {'vip_id': pick_vip_sid(game.players)},
                       to='players')
 
-def _auto_show(q_index):
+def _auto_show(q_index, round_token=None):
     socketio.sleep(3)
     with state_lock:
-        # Номер вопроса обязателен: если за эти 3 с ведущий уже перешёл дальше,
-        # раскрывать нельзя — это был бы следующий вопрос, на который ещё не отвечали.
-        if game.current_phase == 'question' and game.current_q_index == q_index:
+        # Номер вопроса и round_token обязательны: если за эти 3 с ведущий уже
+        # перешёл дальше или перезапустил игру, раскрывать нельзя.
+        if (game.current_phase == 'question'
+                and game.current_q_index == q_index
+                and (round_token is None or game.round_token == round_token)):
             with app.app_context(): _reveal()
 
 @socketio.on('admin_show_answer')
@@ -487,20 +658,30 @@ def _leaderboard():
                   key=lambda x: x['score'], reverse=True)
 
 
+def _build_round_results(deltas=None):
+    deltas = deltas or {}
+    res_list = []
+    for p in list(game.players.values()):
+        res_list.append({
+            'name': p['name'],
+            'answer': p.get('last_answer'),
+            'is_correct': deltas.get(p['name'], 0) > 0,
+        })
+    return res_list
+
+
 def _reveal():
     if game.current_phase != 'question': return
     game.current_phase = 'answer'
     game.next_allowed = False
 
     q = game.questions[game.current_q_index]
-    correct_clean = normalize_answer_strict(q['answer'])
     deltas = {}
 
     # 1. Подсчет очков
     for p in list(game.players.values()):
         ans = p.get('last_answer')
-        user_clean = normalize_answer_strict(ans)
-        is_correct = (user_clean == correct_clean and len(correct_clean) > 0)
+        is_correct = is_answer_match(ans, q['answer'])
         pts = 2 if is_correct else 0
         p['score'] += pts
         deltas[p['name']] = pts
@@ -516,6 +697,7 @@ def _reveal():
         'deltas': deltas,
         'is_last': is_last_round,
     }
+    _save_game_state_locked()
 
     # 3. Отправка результатов каждому игроку персонально (с my_delta)
     for sid, p in list(game.players.items()):
@@ -531,15 +713,7 @@ def _reveal():
     socketio.emit('play_audio', {'file': audio_url}, to='admin_room')
 
     # 5. ОТПРАВКА ОТВЕТОВ В АДМИНКУ (ЭТО БЫЛО УТЕРЯНО)
-    res_list = []
-    for p in list(game.players.values()):
-        u_cl = normalize_answer_strict(p['last_answer'])
-        res_list.append({
-            'name': p['name'],
-            'answer': p['last_answer'],
-            'is_correct': (u_cl == correct_clean and len(correct_clean) > 0)
-        })
-    socketio.emit('round_results', res_list, to='admin_room')
+    socketio.emit('round_results', _build_round_results(deltas), to='admin_room')
 
     _broadcast_admin_info()
 
@@ -556,10 +730,44 @@ def _end_game():
     lb = sorted([{'name': p['name'], 'score': p['score']} for p in list(game.players.values())], key=lambda x:x['score'], reverse=True)
     wins = [p for p in lb if p['score'] == lb[0]['score']] if lb else []
     game.final_results = {'leaderboard': lb, 'winners': wins}
+    _save_game_state_locked()
     socketio.emit('game_over', game.final_results)
     _broadcast_admin_info()
 
 # --- УПРАВЛЕНИЕ ОЧКАМИ ---
+
+@socketio.on('admin_accept_answer')
+@admin_only
+def admin_accept_answer(data):
+    data = data or {}
+    target_id = data.get('id')
+    target_name = str(data.get('name') or '').strip().lower()
+    with state_lock:
+        if game.current_phase != 'answer' or not game.last_reveal:
+            return
+        target_player = None
+        if target_id and target_id in game.players:
+            target_player = game.players[target_id]
+        elif target_name:
+            for p in game.players.values():
+                if p['name'].strip().lower() == target_name:
+                    target_player = p
+                    break
+        if not target_player or not target_player.get('last_answer'):
+            return
+        deltas = game.last_reveal.setdefault('deltas', {})
+        if deltas.get(target_player['name'], 0) != 0:
+            return
+        target_player['score'] += 2
+        deltas[target_player['name']] = 2
+        _save_game_state_locked()
+        socketio.emit('round_results', _build_round_results(deltas), to='admin_room')
+        _broadcast_admin_info()
+        socketio.emit('leaderboard_update', {
+            'leaderboard': _leaderboard(),
+            'accepted_name': target_player['name'],
+        }, to='players')
+
 
 @socketio.on('admin_give_point')
 @admin_only
@@ -568,7 +776,9 @@ def admin_give(data):
     with state_lock:
         if pid in game.players:
             game.players[pid]['score'] += 1
+            _save_game_state_locked()
             _broadcast_admin_info()
+            socketio.emit('leaderboard_update', {'leaderboard': _leaderboard()}, to='players')
 
 @socketio.on('admin_take_point')
 @admin_only
@@ -577,7 +787,9 @@ def admin_take(data):
     with state_lock:
         if pid in game.players:
             game.players[pid]['score'] -= 1
+            _save_game_state_locked()
             _broadcast_admin_info()
+            socketio.emit('leaderboard_update', {'leaderboard': _leaderboard()}, to='players')
 
 @socketio.on('admin_remove_player')
 @admin_only
@@ -589,6 +801,7 @@ def admin_remove_player(data):
             return
         was_vip = pid == pick_vip_sid(game.players)
         del game.players[pid]
+        _save_game_state_locked()
         # Отправляем игроку сообщение о сбросе (выкинет его из игры)
         socketio.emit('game_reset', to=pid)
         _broadcast_admin_info()
@@ -615,7 +828,13 @@ def scan_saved_games():
 
         if media_exists and qs:
             for q in qs:
-                if os.path.exists(os.path.join(media_path, f"{q['id']}-1.mp3")):
+                q_id = q.get('id') if isinstance(q, dict) else None
+                if not q_id:
+                    continue
+                p1 = os.path.join(media_path, f"{q_id}-1.mp3")
+                p2 = os.path.join(media_path, f"{q_id}-2.mp3")
+                if (os.path.isfile(p1) and os.path.getsize(p1) > 0
+                        and os.path.isfile(p2) and os.path.getsize(p2) > 0):
                     valid_files += 1
 
         total = len(qs)
@@ -657,6 +876,12 @@ def on_load_game(data):
         game.is_active = False
         game.current_phase = 'idle'
         game.players = {}
+        game.inputs_enabled = False
+        game.final_results = None
+        game.next_allowed = False
+        game.last_reveal = None
+        game.round_token += 1
+        _save_game_state_locked()
 
     socketio.emit('game_reset', to='players')
     emit('admin_success', {'msg': f'Игра {gid} загружена!'}, to=request.sid)
@@ -697,7 +922,7 @@ def _get_client_state():
         'question_data': {
             'question': q['question'],
             'index': game.current_q_index + 1,
-            'track_meta': q.get('track_meta', ''),
+            'is_asr_track': _is_asr_question(q),
         } if q else None
     }
 
@@ -765,6 +990,8 @@ def on_disconnect():
             game.players[request.sid]['online'] = False
             _broadcast_admin_info()
             _after_player_left_locked(was_vip)
+
+_load_game_state_on_startup()
 
 if __name__ == '__main__':
     socketio.run(
