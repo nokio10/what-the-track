@@ -69,6 +69,8 @@ SYMBOL_NAMES = {
     "_log",
     "clean_word",
     "_word_has_vowel",
+    "_is_repetitive_vocalization",
+    "context_has_answer_spoiler",
     "_should_preserve_skipped_token",
     "_clean_lyrics_line_text",
     "_is_non_lyric_line",

@@ -25,6 +25,8 @@ check_spoiler_in_question = logic["check_spoiler_in_question"]
 should_keep_word_token = logic["should_keep_word_token"]
 is_separator_fragment_candidate = logic["is_separator_fragment_candidate"]
 build_question_payload = logic["build_question_payload"]
+context_has_answer_spoiler = logic["context_has_answer_spoiler"]
+_is_repetitive_vocalization = logic["_is_repetitive_vocalization"]
 
 
 def make_word(
@@ -787,6 +789,46 @@ class QuestionLogicTests(unittest.TestCase):
             context_fallback,
             "Тёплый ветер дует с юга\nЧтобы снова встретить ___",
         )
+
+    def test_context_has_answer_spoiler_blocks_hyphenated_and_previous_line_leaks(self):
+        self.assertTrue(
+            context_has_answer_spoiler(
+                "В то подводное царство, в котором я и живу\nДа, я бандит-амфибия, амфибия я и ___",
+                "бандит",
+            )
+        )
+        self.assertTrue(
+            context_has_answer_spoiler(
+                "Слово не воробей вылетит — пойдешь на хуй\nНе плюй в колодец — на хуй ___",
+                "пойдёшь",
+            )
+        )
+        self.assertFalse(
+            context_has_answer_spoiler(
+                "Боль, это боль, как её ты не ___",
+                "назови",
+            )
+        )
+
+    def test_check_spoiler_in_question_catches_hyphenated_subword(self):
+        words = [
+            make_word("да", 20.0, 20.3),
+            make_word("я", 20.4, 20.6),
+            make_word("бандит-амфибия", 20.7, 21.8),
+            make_word("амфибия", 22.0, 22.7),
+            make_word("я", 22.8, 23.0),
+            make_word("и", 23.1, 23.3),
+            make_word("бандит", 23.5, 24.1, is_eol=True),
+        ]
+        self.assertTrue(check_spoiler_in_question(words, 6, 15000, 23350))
+
+    def test_repetitive_vocalization_filter(self):
+        for bad in ("Айнананана", "лалалала", "хахахаха", "нанана", "таратаратара"):
+            with self.subTest(bad=bad):
+                self.assertTrue(_is_repetitive_vocalization(bad))
+        for good in ("длинношеее", "обороноспособность", "деревья", "гемоглобин", "попятам"):
+            with self.subTest(good=good):
+                self.assertFalse(_is_repetitive_vocalization(good))
 
 
 if __name__ == "__main__":

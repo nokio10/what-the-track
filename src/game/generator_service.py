@@ -1002,6 +1002,34 @@ def _word_has_vowel(word):
     return any(char in RUSSIAN_VOWELS for char in word)
 
 
+def _is_repetitive_vocalization(word_text):
+    clean = clean_word(word_text)
+    if not clean:
+        return False
+    if re.search(r"([а-яa-z]{2,3})\1{2,}", clean):
+        return True
+    return len(clean) >= 7 and len(set(clean)) <= 3
+
+
+def context_has_answer_spoiler(context_str, answer_word):
+    """Проверяет, не встречается ли слово-ответ (включая часть дефисного слова) в тексте вопроса."""
+    answer_clean = clean_word(answer_word)
+    if not answer_clean:
+        return False
+    normalized_context = (context_str or "").lower().replace("ё", "е")
+    normalized_context = re.sub(r"\s*___\s*$", "", normalized_context)
+    context_tokens = set(re.findall(r"[а-яa-z0-9]+", normalized_context))
+    if not context_tokens:
+        return False
+    if answer_clean in context_tokens:
+        return True
+    answer_subwords = [
+        part for part in re.findall(r"[а-яa-z0-9]+", (answer_word or "").lower().replace("ё", "е"))
+        if len(part) >= 4
+    ]
+    return any(part in context_tokens for part in answer_subwords)
+
+
 def _should_preserve_skipped_token(token):
     clean = clean_word(token)
     if not clean or not re.fullmatch(r"[а-яё]+", clean):
@@ -1550,6 +1578,8 @@ def score_lyrics_rhyme_candidates(rhyme_words, total_lines, song_meta=""):
             continue
         if len(clean) < 4 or clean in STOP_WORDS or not _word_has_vowel(clean):
             continue
+        if _is_repetitive_vocalization(clean):
+            continue
         if answer_pos_class(clean) == "function":
             continue
         if clean in extract_separator_blocked_fragments(entry.get("line", "")):
@@ -1791,6 +1821,8 @@ def _score_candidates_with_scores(all_words, extended_range=False, logger=None, 
     for idx, word in enumerate(all_words):
         clean = clean_word(word["word"])
         if len(clean) < 4 or clean in STOP_WORDS:
+            continue
+        if _is_repetitive_vocalization(clean):
             continue
         if answer_pos_class(clean) == "function":
             continue
@@ -2428,6 +2460,9 @@ def select_general_question(
                 continue
             if target_idx > 0 and word["start"] < all_words[target_idx - 1]["end"] - 0.05:
                 continue
+            cand_ctx = build_context_string(all_words, target_idx)
+            if context_has_answer_spoiler(cand_ctx, word["word"]):
+                continue
             return target_idx
 
     return None
@@ -2740,6 +2775,7 @@ qlogic = SimpleNamespace(
     align_words_with_lrc_timings=align_words_with_lrc_timings,
     build_context_string=build_context_string,
     calculate_timings=calculate_timings,
+    context_has_answer_spoiler=context_has_answer_spoiler,
     get_algorithmic_choice=get_algorithmic_choice,
     parse_lrc_timed_lines=parse_lrc_timed_lines,
     question_window_has_enough_context=question_window_has_enough_context,
@@ -2973,6 +3009,7 @@ def generation_task(game_id, token, urls, player_count=0):
                 track_t0 = time.time()
 
                 consensus = None
+                final_context_str = None
                 song_meta = file_data.get("meta", "")
                 if CONSENSUS_MODE == "on" and not has_lyrics:
                     if consensus_ready is None:
@@ -3140,6 +3177,7 @@ def generation_task(game_id, token, urls, player_count=0):
                         continue
 
                     final_target_idx = None
+                    final_context_str = None
                     used_method = "algo"
                     exclusion_passes = [used_answers, set()] if used_answers else [set()]
 
@@ -3191,8 +3229,21 @@ def generation_task(game_id, token, urls, player_count=0):
                                 if cand_idx > 0 and words[cand_idx]['start'] < words[cand_idx - 1]['end'] - 0.05:
                                     continue
 
+                                # Проверка 7: ответ не должен встречаться в отображаемом тексте вопроса
+                                cand_ctx = qlogic.build_context_string(
+                                    words,
+                                    cand_idx,
+                                    is_lyrics_mode=has_lyrics,
+                                    answer_line=cand_line,
+                                    answer_line_idx=cand_line_idx,
+                                    lyrics_text=file_data["lyrics"],
+                                )
+                                if qlogic.context_has_answer_spoiler(cand_ctx, words[cand_idx]["word"]):
+                                    continue
+
                                 # Все проверки пройдены
                                 final_target_idx = cand_idx
+                                final_context_str = cand_ctx
                                 answer_line = cand_line
                                 answer_line_idx = cand_line_idx
                                 q_times, a_times = q_times_cand, a_times_cand
@@ -3239,7 +3290,7 @@ def generation_task(game_id, token, urls, player_count=0):
                 q_seg.export(os.path.join(game_media_folder, f"{qid}-1.mp3"), format="mp3")
                 a_seg.export(os.path.join(game_media_folder, f"{qid}-2.mp3"), format="mp3")
                 
-                context_str = qlogic.build_context_string(
+                context_str = final_context_str or qlogic.build_context_string(
                     words,
                     target_idx,
                     is_lyrics_mode=has_lyrics,
@@ -3951,10 +4002,11 @@ def check_spoiler_in_question(all_words, target_idx, q_start_ms, q_end_ms):
         w_clean = clean_word(w['word'])
         if not w_clean:
             continue
+        w_subwords = re.findall(r"[а-яa-z0-9]+", (w.get("word") or "").lower().replace("ё", "е"))
         word_start_ms = int(w['start'] * 1000)
         word_end_ms = int(w['end'] * 1000)
 
-        if w_clean == answer_clean:
+        if w_clean == answer_clean or answer_clean in w_subwords:
             # Любое пересечение с диапазоном аудио вопроса — это spoiler
             if word_end_ms > q_start_ms and word_start_ms < q_end_ms:
                 return True
